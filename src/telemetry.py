@@ -358,6 +358,84 @@ def instrument_gemini() -> None:
         )
         kwargs["skip_dep_check"] = True
     logfire.instrument_google_genai(**kwargs)
+    if not fix_gemini_usage():
+        logger.warning("[telemetry] Couldn't hook the Gemini token counts; neon may misprice Gemini calls")
+
+
+# neon prices Gemini calls from the span's tokens; image output is billed at its own rate.
+IMAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens.image"
+
+
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _image_tokens(entries: Any, count_name: str) -> Optional[int]:
+    """The IMAGE-modality count in a usage breakdown, or None when it has none."""
+    total = None
+    for entry in entries or ():
+        modality = _field(entry, "modality")
+        if str(getattr(modality, "value", modality) or "").upper() == "IMAGE":
+            count = _field(entry, count_name)
+            if isinstance(count, int):
+                total = (total or 0) + count
+    return total
+
+
+def _set_image_tokens(invocation: Any, count: Optional[int]) -> None:
+    attributes = getattr(invocation, "attributes", None)
+    if count is not None and isinstance(attributes, dict):
+        attributes[IMAGE_OUTPUT_TOKENS] = count
+
+
+def fix_gemini_usage() -> bool:
+    """Make each Gemini span's tokens what Google bills, so neon prices it right.
+
+    - interactions.create (the chat path) records ``gen_ai.usage.output_tokens`` without the
+      thinking tokens, which Google bills as output; generate_content already adds them.
+    - Image tokens out get ``gen_ai.usage.output_tokens.image``, the name neon prices at the
+      image rate (the instrumentation's own is ``gen_ai.usage.image.output_tokens``).
+    """
+    try:
+        from opentelemetry.instrumentation.google_genai import generate_content, interactions
+    except ImportError:
+        return False
+    hooked = False
+
+    original_content = getattr(generate_content, "_apply_response_attributes", None)
+    if original_content is not None and not getattr(original_content, "_cmwgpt_wrapped", False):
+        def apply_content(response: Any, finish_reasons: Any, invocation: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original_content(response, finish_reasons, invocation, *args, **kwargs)
+            try:
+                usage = getattr(response, "usage_metadata", None)
+                _set_image_tokens(invocation, _image_tokens(getattr(usage, "candidates_tokens_details", None),
+                                                            "token_count"))
+            except Exception as e:
+                logger.debug("[telemetry] Couldn't add Gemini image tokens: %s", e)
+            return result
+
+        apply_content._cmwgpt_wrapped = True  # type: ignore[attr-defined]
+        generate_content._apply_response_attributes = apply_content
+    hooked = original_content is not None
+
+    original_interaction = getattr(interactions, "_apply_interaction_response_attributes", None)
+    if original_interaction is not None and not getattr(original_interaction, "_cmwgpt_wrapped", False):
+        def apply_interaction(response: Any, invocation: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original_interaction(response, invocation, *args, **kwargs)
+            try:
+                usage = getattr(response, "usage", None)
+                output = _field(usage, "total_output_tokens")
+                thoughts = _field(usage, "total_thought_tokens")
+                if isinstance(thoughts, int) and thoughts:
+                    invocation.output_tokens = (output if isinstance(output, int) else 0) + thoughts
+                _set_image_tokens(invocation, _image_tokens(_field(usage, "output_tokens_by_modality"), "tokens"))
+            except Exception as e:
+                logger.debug("[telemetry] Couldn't fix Gemini interaction tokens: %s", e)
+            return result
+
+        apply_interaction._cmwgpt_wrapped = True  # type: ignore[attr-defined]
+        interactions._apply_interaction_response_attributes = apply_interaction
+    return hooked and original_interaction is not None
 
 
 def instrument_http() -> None:
