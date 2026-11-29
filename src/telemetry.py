@@ -1,7 +1,8 @@
-"""Tracing and logs through Pydantic Logfire (OpenTelemetry).
+"""Tracing and logs through the Logfire SDK (OpenTelemetry), exported to neon.
 
-:func:`setup_telemetry` runs once at startup (``main.py``). With a Logfire write token in
-``LOGFIRE_TOKEN`` (or ``LOGFIRE_API_KEY``) it sends:
+:func:`setup_telemetry` runs once at startup (``main.py``). With a neon write token in
+``OTEL_EXPORTER_OTLP_HEADERS`` (deployd sets the endpoint, service name and version) it sends
+over OTLP (and to Logfire's cloud too, only if a ``LOGFIRE_TOKEN`` is ever set again):
 
 - a span per Discord REST call (discord.py's aiohttp requests), with Discord's rate-limit headers,
 - a span per Claude and Gemini call, with the prompt, reply, tool calls, tokens and model,
@@ -331,10 +332,13 @@ def instrument_gemini() -> None:
     The bot always runs the newest google-genai, and the instrumentation's declared range can
     lag a major version behind; by default it then instruments nothing and logs an error. Its
     hooks are on SDK methods that have kept their names and shapes (checked against
-    google-genai 3.2 with instrumentation 1.3b0: generate_content and interactions.create both
-    return normally and produce spans with token counts), so the version check is skipped,
-    with a warning saying so. If a future SDK does break the hooks, set
-    GEMINI_TRACING_STRICT=true to go back to tracing only declared versions.
+    google-genai 3.6.1 with instrumentation 1.3b0, the newest, which still declares ``<3``:
+    generate_content and a streamed interactions.create both produce ``gen_ai.*`` spans with
+    token counts, and an inline image comes out as a note, not base64), so the version check
+    is skipped and an info line says so. The conflict's own text ("so nothing can be
+    instrumented") is left out of that line: with the check skipped, everything is. If a future
+    SDK does break the hooks, set GEMINI_TRACING_STRICT=true to go back to tracing only
+    declared versions.
     """
     kwargs: Dict[str, Any] = {}
     try:
@@ -348,9 +352,90 @@ def instrument_gemini() -> None:
         if os.environ.get("GEMINI_TRACING_STRICT", "").lower() in ("true", "1"):
             logger.warning("[telemetry] Gemini SDK calls aren't traced (GEMINI_TRACING_STRICT is on): %s", conflict)
             return
-        logger.warning("[telemetry] Tracing Gemini SDK calls on a version its instrumentation hasn't declared: %s", conflict)
+        logger.info(
+            "[telemetry] Tracing Gemini SDK calls anyway: the instrumentation declares %s, installed is %s",
+            getattr(conflict, "required", "?"), getattr(conflict, "found", "?"),
+        )
         kwargs["skip_dep_check"] = True
     logfire.instrument_google_genai(**kwargs)
+    if not fix_gemini_usage():
+        logger.warning("[telemetry] Couldn't hook the Gemini token counts; neon may misprice Gemini calls")
+
+
+# neon prices Gemini calls from the span's tokens; image output is billed at its own rate.
+IMAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens.image"
+
+
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _image_tokens(entries: Any, count_name: str) -> Optional[int]:
+    """The IMAGE-modality count in a usage breakdown, or None when it has none."""
+    total = None
+    for entry in entries or ():
+        modality = _field(entry, "modality")
+        if str(getattr(modality, "value", modality) or "").upper() == "IMAGE":
+            count = _field(entry, count_name)
+            if isinstance(count, int):
+                total = (total or 0) + count
+    return total
+
+
+def _set_image_tokens(invocation: Any, count: Optional[int]) -> None:
+    attributes = getattr(invocation, "attributes", None)
+    if count is not None and isinstance(attributes, dict):
+        attributes[IMAGE_OUTPUT_TOKENS] = count
+
+
+def fix_gemini_usage() -> bool:
+    """Make each Gemini span's tokens what Google bills, so neon prices it right.
+
+    - interactions.create (the chat path) records ``gen_ai.usage.output_tokens`` without the
+      thinking tokens, which Google bills as output; generate_content already adds them.
+    - Image tokens out get ``gen_ai.usage.output_tokens.image``, the name neon prices at the
+      image rate (the instrumentation's own is ``gen_ai.usage.image.output_tokens``).
+    """
+    try:
+        from opentelemetry.instrumentation.google_genai import generate_content, interactions
+    except ImportError:
+        return False
+    hooked = False
+
+    original_content = getattr(generate_content, "_apply_response_attributes", None)
+    if original_content is not None and not getattr(original_content, "_cmwgpt_wrapped", False):
+        def apply_content(response: Any, finish_reasons: Any, invocation: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original_content(response, finish_reasons, invocation, *args, **kwargs)
+            try:
+                usage = getattr(response, "usage_metadata", None)
+                _set_image_tokens(invocation, _image_tokens(getattr(usage, "candidates_tokens_details", None),
+                                                            "token_count"))
+            except Exception as e:
+                logger.debug("[telemetry] Couldn't add Gemini image tokens: %s", e)
+            return result
+
+        apply_content._cmwgpt_wrapped = True  # type: ignore[attr-defined]
+        generate_content._apply_response_attributes = apply_content
+    hooked = original_content is not None
+
+    original_interaction = getattr(interactions, "_apply_interaction_response_attributes", None)
+    if original_interaction is not None and not getattr(original_interaction, "_cmwgpt_wrapped", False):
+        def apply_interaction(response: Any, invocation: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original_interaction(response, invocation, *args, **kwargs)
+            try:
+                usage = getattr(response, "usage", None)
+                output = _field(usage, "total_output_tokens")
+                thoughts = _field(usage, "total_thought_tokens")
+                if isinstance(thoughts, int) and thoughts:
+                    invocation.output_tokens = (output if isinstance(output, int) else 0) + thoughts
+                _set_image_tokens(invocation, _image_tokens(_field(usage, "output_tokens_by_modality"), "tokens"))
+            except Exception as e:
+                logger.debug("[telemetry] Couldn't fix Gemini interaction tokens: %s", e)
+            return result
+
+        apply_interaction._cmwgpt_wrapped = True  # type: ignore[attr-defined]
+        interactions._apply_interaction_response_attributes = apply_interaction
+    return hooked and original_interaction is not None
 
 
 def instrument_http() -> None:

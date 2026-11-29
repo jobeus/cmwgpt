@@ -340,11 +340,16 @@ def _gemini_calls(monkeypatch, conflict):
 
 def test_gemini_is_traced_past_the_version_check_when_its_instrumentation_is_behind(monkeypatch, caplog):
     monkeypatch.delenv("GEMINI_TRACING_STRICT", raising=False)
-    calls = _gemini_calls(monkeypatch, "only instruments google-genai<3")
-    with caplog.at_level("WARNING"):
+    from opentelemetry.instrumentation.dependencies import DependencyConflict
+
+    calls = _gemini_calls(monkeypatch, DependencyConflict("google-genai>=1.32.0,<3", "google-genai 3.6.1"))
+    with caplog.at_level("INFO"):
         telemetry.instrument_gemini()
     assert calls == [{"skip_dep_check": True}]
-    assert "hasn't declared" in caplog.text
+    assert "Tracing Gemini SDK calls anyway" in caplog.text and "google-genai 3.6.1" in caplog.text
+    # The conflict's own wording would wrongly say nothing is traced.
+    assert "nothing can be instrumented" not in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_gemini_strict_mode_leaves_an_undeclared_version_untraced(monkeypatch):
@@ -358,3 +363,53 @@ def test_gemini_is_instrumented_normally_when_versions_match(monkeypatch):
     calls = _gemini_calls(monkeypatch, None)
     telemetry.instrument_gemini()
     assert calls == [{}]
+
+
+def test_gemini_interactions_count_thinking_as_output_and_name_image_tokens():
+    from opentelemetry.instrumentation.google_genai import interactions
+
+    assert telemetry.fix_gemini_usage()
+    usage = SimpleNamespace(total_input_tokens=1130, total_output_tokens=5, total_cached_tokens=None,
+                            total_thought_tokens=47, input_tokens_by_modality=None,
+                            output_tokens_by_modality=[{"modality": "image", "tokens": 1290}, {"modality": "text", "tokens": 5}],
+                            cached_tokens_by_modality=None)
+    response = SimpleNamespace(model="gemini-4-hydrogen", id="v1_x", usage=usage)
+    invocation = SimpleNamespace(attributes={})
+    interactions._apply_interaction_response_attributes(
+        response, invocation, SimpleNamespace(should_capture_content=lambda: False))
+    assert invocation.output_tokens == 52  # Google bills thinking as output
+    assert invocation.input_tokens == 1130
+    assert invocation.attributes[telemetry.IMAGE_OUTPUT_TOKENS] == 1290
+
+
+def test_gemini_generate_content_names_its_image_output_tokens():
+    from google.genai import types
+    from opentelemetry.instrumentation.google_genai import generate_content
+
+    assert telemetry.fix_gemini_usage()
+    response = types.GenerateContentResponse(
+        response_id="r1", model_version="gemini-nano-banana-2.1",
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=6, candidates_token_count=1300, thoughts_token_count=100,
+            candidates_tokens_details=[types.ModalityTokenCount(modality="IMAGE", token_count=1290),
+                                       types.ModalityTokenCount(modality="TEXT", token_count=10)]))
+    calls = []
+    invocation = SimpleNamespace(attributes={}, set_input_tokens=calls.append, set_output_tokens=calls.append,
+                                 set_cache_read_input_tokens=calls.append, output_tokens=None)
+    generate_content._apply_response_attributes(response, [], invocation)
+    assert invocation.output_tokens == 1400
+    assert invocation.attributes[telemetry.IMAGE_OUTPUT_TOKENS] == 1290
+
+
+def test_gemini_text_calls_carry_no_image_output_tokens():
+    from opentelemetry.instrumentation.google_genai import interactions
+
+    telemetry.fix_gemini_usage()
+    usage = SimpleNamespace(total_input_tokens=10, total_output_tokens=5, total_cached_tokens=None,
+                            total_thought_tokens=None, input_tokens_by_modality=None,
+                            output_tokens_by_modality=None, cached_tokens_by_modality=None)
+    invocation = SimpleNamespace(attributes={})
+    interactions._apply_interaction_response_attributes(
+        SimpleNamespace(model="m", id=None, usage=usage), invocation, SimpleNamespace(should_capture_content=lambda: False))
+    assert invocation.output_tokens == 5
+    assert telemetry.IMAGE_OUTPUT_TOKENS not in invocation.attributes

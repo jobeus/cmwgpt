@@ -936,26 +936,8 @@ class TestClientTools(unittest.IsolatedAsyncioTestCase):
             await service.get_chat_completion(model="sonnet", messages=USER, tools=[self.tool()])
         self.assertEqual(client.beta.messages.create.await_count, 1)
 
-    async def test_mention_requests_get_the_logfire_logs_read_only(self):
+    async def test_mention_requests_get_the_neon_logs_read_only(self):
         service, client = self.make_service(_response("answer"))
-        service._logfire_read_token = "pylf_read"
-        service._logs_channel_id = 42
-
-        await service.get_chat_completion(
-            model="sonnet", messages=USER, tools=[self.tool()], channel_id=42)
-
-        sent = client.beta.messages.create.call_args.kwargs
-        self.assertEqual(sent["mcp_servers"][0]["authorization_token"], "pylf_read")
-        toolset = next(t for t in sent["tools"] if t.get("type") == "mcp_toolset")
-        self.assertEqual(toolset["default_config"], {"enabled": False})
-        self.assertIn("query_run", toolset["configs"])
-        self.assertFalse(any(name.startswith(("dashboard", "alert", "variable")) for name in toolset["configs"]))
-        self.assertIn("mcp-client-2025-11-20", sent["betas"])
-        self.assertTrue(service.logs_available(42))
-
-    async def test_neon_replaces_logfire_when_both_neon_settings_are_set(self):
-        service, client = self.make_service(_response("answer"))
-        service._logfire_read_token = "pylf_read"
         service._neon_read_token = "nnr_read"
         service._neon_mcp_url = "https://neon-edge.example/mcp"
         service._logs_channel_id = 42
@@ -972,17 +954,20 @@ class TestClientTools(unittest.IsolatedAsyncioTestCase):
         for name in ("query_run", "issue_list", "search_logs", "get_trace", "llm_usage", "service_status"):
             self.assertIn(name, toolset["configs"])
         self.assertNotIn("metrics_query", toolset["configs"])
-        self.assertEqual(service.logs_backend, "neon")
+        self.assertEqual(toolset["default_config"], {"enabled": False})
+        self.assertIn("mcp-client-2025-11-20", sent["betas"])
+        self.assertTrue(service.logs_available(42))
 
-    def test_logs_backend_falls_back_to_logfire_then_none(self):
+    def test_logs_need_both_neon_settings(self):
         service, _ = self.make_service()
-        self.assertIsNone(service.logs_backend)
-        service._logfire_read_token = "pylf_read"
-        self.assertEqual(service.logs_backend, "logfire")
-        service._neon_read_token = "nnr_read"  # without a URL neon isn't used
-        self.assertEqual(service.logs_backend, "logfire")
+        service._logs_channel_id = 42
+        self.assertFalse(service.logs_configured)
+        service._neon_read_token = "nnr_read"  # without a URL there are no logs
+        self.assertFalse(service.logs_configured)
+        self.assertFalse(service.logs_available(42))
         service._neon_mcp_url = "https://neon-edge.example/mcp"
-        self.assertEqual(service.logs_backend, "neon")
+        self.assertTrue(service.logs_configured)
+        self.assertTrue(service.logs_available(42))
 
     async def test_no_logs_without_a_key_outside_the_channel_or_without_client_tools(self):
         service, client = self.make_service(_response("answer"), _response("answer"), _response("answer"),
@@ -990,7 +975,8 @@ class TestClientTools(unittest.IsolatedAsyncioTestCase):
         service._logs_channel_id = 42
         await service.get_chat_completion(model="sonnet", messages=USER, tools=[self.tool()],
                                           channel_id=42)
-        service._logfire_read_token = "pylf_read"
+        service._neon_read_token = "nnr_read"
+        service._neon_mcp_url = "https://neon-edge.example/mcp"
         # Another channel, or no channel set at all, doesn't get them.
         await service.get_chat_completion(model="sonnet", messages=USER, tools=[self.tool()],
                                           channel_id=7)
@@ -1004,13 +990,14 @@ class TestClientTools(unittest.IsolatedAsyncioTestCase):
         for call in client.beta.messages.create.call_args_list:
             self.assertNotIn("mcp_servers", call.kwargs)
 
-    async def test_a_logfire_mcp_failure_retries_without_the_logs(self):
+    async def test_a_logs_mcp_failure_retries_without_the_logs(self):
         request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
         auth = anthropic.BadRequestError(
-            "mcp_servers[0] 'logfire': Authentication error while communicating with MCP server.",
+            "mcp_servers[0] 'neon': Authentication error while communicating with MCP server.",
             response=httpx.Response(400, request=request), body=None)
         service, client = self.make_service(auth, _response("answer"))
-        service._logfire_read_token = "pylf_revoked"
+        service._neon_read_token = "nnr_revoked"
+        service._neon_mcp_url = "https://neon-edge.example/mcp"
         service._logs_channel_id = 42
 
         text, _ = await service.get_chat_completion(
@@ -1099,15 +1086,12 @@ class TestCodeExecution(unittest.IsolatedAsyncioTestCase):
                          WEB_SEARCH_STATUS)
 
 
-def test_logs_note_teaches_clickhouse_for_neon_and_keeps_logfire_otherwise():
+def test_logs_note_teaches_neon_clickhouse():
     from src.bot.handlers.mention import _logs_note
 
-    neon = _logs_note(42, "neon")
+    neon = _logs_note(42)
     assert "attributes['key']" in neon and "hasToken" in neon and "search_logs" in neon
-    assert "->>" not in neon
-    logfire = _logs_note(42, "logfire")
-    assert "attributes->>'key'" in logfire and "search_logs" not in logfire
-    assert "42" in neon and "42" in logfire
+    assert "->>" not in neon and "42" in neon
 
 
 def test_neon_mcp_url_carries_the_current_traceparent():
