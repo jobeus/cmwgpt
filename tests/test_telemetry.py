@@ -10,6 +10,7 @@ from src.telemetry import (
     ROUTINE_ATTRIBUTE,
     instrument_command_tree,
     keep_trace,
+    neon_configured,
     telemetry_token,
     without_blobs,
 )
@@ -21,6 +22,12 @@ def test_token_prefers_logfire_token_then_api_key():
     assert telemetry_token({"LOGFIRE_TOKEN": "a", "LOGFIRE_API_KEY": "b"}) == "a"
     assert telemetry_token({"LOGFIRE_API_KEY": " b "}) == "b"
     assert telemetry_token({}) == ""
+
+
+def test_neon_is_configured_by_its_token():
+    assert neon_configured({"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=nnw_x"})
+    assert not neon_configured({"OTEL_EXPORTER_OTLP_HEADERS": " "})
+    assert not neon_configured({})
 
 
 def test_environment_from_env_file(monkeypatch):

@@ -59,6 +59,12 @@ def telemetry_token(env: Optional[dict] = None) -> str:
     return (source.get("LOGFIRE_TOKEN") or source.get("LOGFIRE_API_KEY") or "").strip()
 
 
+def neon_configured(env: Optional[dict] = None) -> bool:
+    """neon (jobe's OTLP backend): deployd sets OTEL_EXPORTER_OTLP_ENDPOINT, .env holds the token."""
+    source = os.environ if env is None else env
+    return bool((source.get("OTEL_EXPORTER_OTLP_HEADERS") or "").strip())
+
+
 def _environment(env_file: Optional[str]) -> str:
     explicit = os.environ.get("LOGFIRE_ENVIRONMENT", "").strip()
     if explicit:
@@ -468,21 +474,24 @@ def instrument_command_tree(tree: Any) -> None:
 
 def setup_telemetry(env_file: Optional[str] = None) -> bool:
     """Configure Logfire and instrument the libraries. Returns whether data is being sent."""
-    global _configured
+    global _configured, _sending
     if _configured:
-        return bool(telemetry_token())
+        return _sending
     _configured = True
 
-    global _sending
     token = telemetry_token()
-    if not token:
+    neon = neon_configured()
+    if not token and not neon:
         # Keeps logfire.span() quiet and cheap; nothing is exported.
         logfire.configure(send_to_logfire=False, console=False, metrics=False)
-        logger.info("[telemetry] No LOGFIRE_TOKEN; tracing is off")
+        logger.info("[telemetry] No neon token (OTEL_EXPORTER_OTLP_HEADERS) or LOGFIRE_TOKEN; tracing is off")
         return False
 
+    # neon gets everything through the SDK's own OTLP exporter (OTEL_EXPORTER_OTLP_*);
+    # Logfire's service only while a LOGFIRE_TOKEN is set.
     logfire.configure(
-        token=token,
+        token=token or None,
+        send_to_logfire="if-token-present",
         service_name=SERVICE_NAME,
         environment=_environment(env_file),
         console=False,
@@ -517,5 +526,6 @@ def setup_telemetry(env_file: Optional[str] = None) -> bool:
     handler = logfire.LogfireLoggingHandler(level=logging.INFO)
     logging.getLogger().addHandler(handler)
 
-    logger.info("[telemetry] Sending traces and logs to Logfire (%s)", _environment(env_file))
+    destinations = " and ".join(d for d, on in (("neon", neon), ("Logfire", bool(token))) if on)
+    logger.info("[telemetry] Sending traces and logs to %s (%s)", destinations, _environment(env_file))
     return True
