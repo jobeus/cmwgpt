@@ -139,22 +139,20 @@ ADVISOR_STATUS = "asking a smarter model for advice..."
 # What the reply preview says while the model is working, by the content block it's on.
 LOGS_STATUS = "checking my logs..."
 
-# The bot's own traces and logs in Logfire, through the API's MCP connector (Anthropic calls the
-# server). Read-only tools only; the key's own scope limits it further.
+# The bot's own traces and logs in neon (jobe's self-hosted OTLP backend), through the API's MCP
+# connector (Anthropic calls the server). Read-only tools only; the read token limits every tool
+# to the bot's own project and journal lines.
 MCP_BETA = "mcp-client-2025-11-20"
-LOGFIRE_MCP_NAME = "logfire"
-LOGFIRE_MCP_TOOLS = ("query_run", "query_schema_reference", "query_find_exceptions_in_file", "issue_list")
-# neon (jobe's self-hosted logs and traces): Logfire's four by name, plus tools over its journal,
-# deploys and LLM calls. The token limits every tool to the bot's own project and journal lines.
 NEON_MCP_NAME = "neon"
-NEON_MCP_TOOLS = LOGFIRE_MCP_TOOLS + (
+NEON_MCP_TOOLS = (
+    "query_run", "query_schema_reference", "query_find_exceptions_in_file", "issue_list",
     "list_projects", "search_logs", "get_trace", "logs_around", "llm_usage", "deploy_history", "service_status",
 )
 
 
-def logs_mcp_params(url: str, token: str, name: str = LOGFIRE_MCP_NAME,
-                    tools: Sequence[str] = LOGFIRE_MCP_TOOLS) -> Dict[str, Any]:
-    """The request fields that give the model a logs MCP server's tools (Logfire's or neon's)."""
+def logs_mcp_params(url: str, token: str, name: str = NEON_MCP_NAME,
+                    tools: Sequence[str] = NEON_MCP_TOOLS) -> Dict[str, Any]:
+    """The request fields that give the model the logs MCP server's tools."""
     return {
         "mcp_servers": [{"type": "url", "url": url, "name": name, "authorization_token": token}],
         "toolset": {
@@ -180,13 +178,8 @@ def with_traceparent(url: str) -> str:
     return f"{url}{'&' if '?' in url else '?'}{urlencode({'traceparent': tp})}"
 
 
-def logfire_mcp_params(url: str, token: str) -> Dict[str, Any]:
-    """The request fields that give the model the Logfire MCP tools."""
-    return logs_mcp_params(url, token)
-
-
-def _without_logfire_mcp(kwargs: Dict[str, Any]) -> Dict[str, Any]:
-    """``kwargs`` with the Logfire MCP server, its toolset and its beta taken out."""
+def _without_logs_mcp(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """``kwargs`` with the logs MCP server, its toolset and its beta taken out."""
     trimmed = {k: v for k, v in kwargs.items() if k != "mcp_servers"}
     trimmed["tools"] = [t for t in kwargs.get("tools", []) if t.get("type") != "mcp_toolset"]
     trimmed["betas"] = [b for b in kwargs.get("betas", []) if b != MCP_BETA]
@@ -508,16 +501,13 @@ Slot = Tuple[int, str]
 class AnthropicService:
     """Service for handling direct Claude API interactions."""
 
-    def __init__(self, api_key: Optional[str] = None, *, logfire_read_token: str = "",
-                 logfire_mcp_url: str = "https://logfire-us.pydantic.dev/mcp",
+    def __init__(self, api_key: Optional[str] = None, *,
                  neon_read_token: str = "", neon_mcp_url: str = "",
                  logs_channel_id: Optional[int] = None, context_store: Optional[StateStore] = None):
         self._api_key = api_key
-        self._logfire_read_token = logfire_read_token
         self._neon_read_token = neon_read_token
         self._neon_mcp_url = neon_mcp_url
         self._logs_channel_id = logs_channel_id
-        self._logfire_mcp_url = logfire_mcp_url
         self._client: Optional[anthropic.AsyncAnthropic] = None
         self._bot_id_loader: Optional[Callable[[], Optional[int]]] = None
         # slot -> index of the last history message marked in the previous request
@@ -550,26 +540,19 @@ class AnthropicService:
             logger.info("Restored Claude cache state for %s channels", len(self._history_breakpoints))
 
     @property
-    def logs_backend(self) -> Optional[str]:
-        """Where the logs tool reads the bot's traces: "neon" when it's set up, else "logfire", else None."""
-        if self._neon_read_token and self._neon_mcp_url:
-            return "neon"
-        if self._logfire_read_token:
-            return "logfire"
-        return None
+    def logs_configured(self) -> bool:
+        """Whether the logs tool can read the bot's traces: neon's read token and MCP URL are both set."""
+        return bool(self._neon_read_token and self._neon_mcp_url)
 
     def _logs_mcp_params(self) -> Dict[str, Any]:
-        if self.logs_backend == "neon":
-            return logs_mcp_params(with_traceparent(self._neon_mcp_url), self._neon_read_token,
-                                   NEON_MCP_NAME, NEON_MCP_TOOLS)
-        return logfire_mcp_params(self._logfire_mcp_url, self._logfire_read_token)
+        return logs_mcp_params(with_traceparent(self._neon_mcp_url), self._neon_read_token)
 
     def logs_available(self, channel_id: Optional[int]) -> bool:
-        """Whether mention replies in ``channel_id`` can query the bot's own traces (neon or Logfire).
+        """Whether mention replies in ``channel_id`` can query the bot's own traces in neon.
 
         Only in the one configured channel: the traces hold every channel's conversations.
         """
-        return self.logs_backend is not None and channel_id is not None and channel_id == self._logs_channel_id
+        return self.logs_configured and channel_id is not None and channel_id == self._logs_channel_id
 
     def set_client(self, client) -> None:
         """Set a custom client (useful for testing)."""
@@ -865,9 +848,9 @@ class AnthropicService:
                 except anthropic.BadRequestError as e:
                     if kwargs.get("mcp_servers") and _is_mcp_error(e):
                         # The logs server is down or the key stopped working: answer without the logs.
-                        logger.warning("[%s] Logs MCP (%s) failed, retrying without it: %s",
-                                       api_model, self.logs_backend, e.message)
-                        kwargs = _without_logfire_mcp(kwargs)
+                        logger.warning("[%s] Logs MCP (neon) failed, retrying without it: %s",
+                                       api_model, e.message)
+                        kwargs = _without_logs_mcp(kwargs)
                         continue
                     if strict_dropped or not _is_grammar_error(e) or not kwargs.get("tools"):
                         raise

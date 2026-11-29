@@ -340,11 +340,16 @@ def _gemini_calls(monkeypatch, conflict):
 
 def test_gemini_is_traced_past_the_version_check_when_its_instrumentation_is_behind(monkeypatch, caplog):
     monkeypatch.delenv("GEMINI_TRACING_STRICT", raising=False)
-    calls = _gemini_calls(monkeypatch, "only instruments google-genai<3")
-    with caplog.at_level("WARNING"):
+    from opentelemetry.instrumentation.dependencies import DependencyConflict
+
+    calls = _gemini_calls(monkeypatch, DependencyConflict("google-genai>=1.32.0,<3", "google-genai 3.6.1"))
+    with caplog.at_level("INFO"):
         telemetry.instrument_gemini()
     assert calls == [{"skip_dep_check": True}]
-    assert "hasn't declared" in caplog.text
+    assert "Tracing Gemini SDK calls anyway" in caplog.text and "google-genai 3.6.1" in caplog.text
+    # The conflict's own wording would wrongly say nothing is traced.
+    assert "nothing can be instrumented" not in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_gemini_strict_mode_leaves_an_undeclared_version_untraced(monkeypatch):

@@ -50,25 +50,25 @@ These are loaded by `src/config.py`, except where a row names another file.
 | --- | --- | --- |
 | `REDIS_URL` | `redis://127.0.0.1:6379/0` | Per-user memory and content caches; use `redis://redis:6379/0` in the Docker dev stack. See `docs/redis_setup.md` |
 
-## Tracing (Pydantic Logfire)
+## Tracing (neon)
+
+The bot traces through the Logfire SDK (the OpenTelemetry instrumentation layer), which exports over OTLP to jobe's [neon](https://github.com/jobeus/neon): OTLP into ClickHouse on grizzly, with the UI in panel.jobe.wtf. Nothing goes to Logfire's cloud.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `LOGFIRE_TOKEN` | empty | Logfire project write token (`LOGFIRE_API_KEY` is read too). Set it and the bot sends traces and INFO+ logs; leave it empty and nothing is sent |
+| `OTEL_EXPORTER_OTLP_HEADERS` | empty | `Authorization=nnw_…`: a neon write token for project `cmwgpt`. Set it and the bot sends traces, INFO+ logs and system metrics; leave it empty and nothing is sent |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | set by deployd | Where OTLP goes. On grizzly deployd sets `http://127.0.0.1:4318`, with `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` (`service.version` = the release's commit); set it yourself only when running elsewhere |
 | `GEMINI_TRACING_STRICT` | `false` | Gemini SDK calls are traced even when the tracing plugin hasn't declared support for the installed `google-genai` (the bot always runs the newest). Set to `true` to trace only declared versions, if a new SDK ever breaks the plugin's hooks |
-| `LOGFIRE_READ_TOKEN` | the tracing key | A Logfire key with `project:read`, for the logs tool below. Only needed when the tracing key can't read |
-| `LOGFIRE_MCP_URL` | `https://logfire-us.pydantic.dev/mcp` | Logfire's MCP server (`logfire-eu` for an EU project) |
-| `NEON_MCP_URL` | empty | jobe's neon MCP server (`https://neon-edge.jobe.wtf/mcp`). With `NEON_READ_TOKEN` also set, the logs tool reads neon instead of Logfire, with more tools (log search, traces, nearby lines, LLM usage, deploys, service status) |
-| `NEON_READ_TOKEN` | empty | A neon read token scoped to the bot's own traces and journal lines (`--project cmwgpt --project journal/cmwgpt`) |
+| `NEON_READ_TOKEN` | empty | A neon read token scoped to the bot's own traces and journal lines (`--project cmwgpt --project journal/cmwgpt`), for the logs tool below |
+| `NEON_MCP_URL` | empty | neon's MCP server (`https://neon-edge.jobe.wtf/mcp`). The logs tool needs both this and `NEON_READ_TOKEN`; without them it's off |
 | `DISCORD_CHANNEL_ID` | empty | The one channel where mentions get the logs tool below; unset, it's off everywhere |
-| `LOGFIRE_ENVIRONMENT` | `development` for `.env.development`, else `production` | The environment Logfire files the traces under |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | empty | A second destination for everything the Logfire SDK sends, after the same scrubbing and sampling: on grizzly `http://127.0.0.1:4318`, jobe's [neon](https://github.com/jobeus/neon). Logfire keeps getting it too while `LOGFIRE_TOKEN` is set |
-| `OTEL_EXPORTER_OTLP_HEADERS` | empty | `Authorization=nnw_…`: a neon write token for project `cmwgpt` |
-| `OTEL_METRICS_EXPORTER` | `otlp` | `none` keeps system metrics out of the second destination (neon doesn't store metrics yet) |
+| `LOGFIRE_ENVIRONMENT` | `development` for `.env.development`, else `production` | The `deployment.environment` on the spans |
+| `OTEL_METRICS_EXPORTER` | `otlp` | `none` keeps the system metrics out of neon |
+| `LOGFIRE_TOKEN` | empty | Only if Logfire's cloud is ever wanted again: with a Logfire write token the SDK sends there too. Unset on grizzly |
 
 Each mention is one trace: the context building, every Claude/Gemini call (prompt, reply, tool calls, tokens), every tool call, HTTP fetches and Redis commands, with the mention's cost and usage stats on the root span. Slash commands, the nightly memory job, death announcements and delivered reminders get their own traces. Images in prompts and tool results show up as a `[image/png, 412 KB: https://paste.jobe.wtf/abc.png]` note instead of base64: PNGs and JPEGs are uploaded to paste.jobe.wtf (once each; the links are kept in Redis) so the trace links to them. Gemini chat calls don't record their images at all. The 15-second reminder and death-page polls only keep a trace when the poll does something. The code is in `src/telemetry.py`.
 
-The direct Claude models can also read these traces when answering a mention in `DISCORD_CHANNEL_ID`, so you can ask the bot there why it failed or was slow. Only that channel gets it (a thread under it has its own id and doesn't), because the traces hold every channel's conversations. Each mention request includes Logfire's MCP server through the Claude API's MCP connector: Anthropic connects to it with the key from the request, and nothing is stored on the Claude side. Only read-only tools are allowed (`query_run`, `query_schema_reference`, `query_find_exceptions_in_file`, `issue_list`). If Logfire rejects the key or is down, the request is retried without the logs. Anyone who can post in that channel can ask it about any traced conversation.
+The direct Claude models can also read these traces when answering a mention in `DISCORD_CHANNEL_ID`, so you can ask the bot there why it failed or was slow. Only that channel gets it (a thread under it has its own id and doesn't), because the traces hold every channel's conversations. Each mention request includes neon's MCP server through the Claude API's MCP connector: Anthropic connects to it with the read token from the request, and nothing is stored on the Claude side. The server URL carries the mention's `traceparent`, so neon's tool-call spans land in the mention's trace. Only read-only tools are allowed (`query_run`, `query_schema_reference`, `query_find_exceptions_in_file`, `issue_list`, `list_projects`, `search_logs`, `get_trace`, `logs_around`, `llm_usage`, `deploy_history`, `service_status`), and the token limits them to the bot's own traces and journal lines. If neon rejects the token or is down, the request is retried without the logs. Anyone who can post in that channel can ask it about any traced conversation.
 
 ## Recommended minimal setups
 

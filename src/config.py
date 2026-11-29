@@ -91,10 +91,8 @@ class AppConfig:
     irc_nicks_path: str = ""
     # The old IRC quote bot's quotes, one per line; the old_quotes tool is off when unset.
     old_quote_bot_path: str = ""
-    # A Logfire key with project:read, so the chat models can query the bot's own traces.
-    logfire_read_token: str = ""
-    logfire_mcp_url: str = "https://logfire-us.pydantic.dev/mcp"
-    # neon (jobe's own logs and traces) instead of Logfire for that tool: both set = neon.
+    # neon (jobe's own logs and traces): a read token and its MCP URL, so the chat models can
+    # query the bot's own traces. The logs tool is off unless both are set.
     neon_read_token: str = ""
     neon_mcp_url: str = ""
     # The one channel where mentions get that logs tool; off everywhere when unset.
@@ -138,11 +136,6 @@ def load_config(
         irc_log_path=source.get("IRC_LOG", "").strip(),
         irc_nicks_path=source.get("IRC_NICKS", "").strip(),
         old_quote_bot_path=source.get("OLD_QUOTE_BOT", "").strip(),
-        # Its own key if set, else the tracing key (fine when that one also has project:read).
-        logfire_read_token=(
-            source.get("LOGFIRE_READ_TOKEN") or source.get("LOGFIRE_TOKEN") or source.get("LOGFIRE_API_KEY") or ""
-        ).strip(),
-        logfire_mcp_url=source.get("LOGFIRE_MCP_URL", "").strip() or "https://logfire-us.pydantic.dev/mcp",
         neon_read_token=source.get("NEON_READ_TOKEN", "").strip(),
         neon_mcp_url=source.get("NEON_MCP_URL", "").strip(),
         logs_channel_id=_read_optional_int(source.get("DISCORD_CHANNEL_ID")),

@@ -204,7 +204,7 @@ sequenceDiagram
 - The system prompt tells every model to write specific times as Discord timestamps (`<t:unix:style>`), which each reader sees in their own time zone. To make the Unix arithmetic reliable, the mention also ends with a `<now>` block (`_now_block` in `src/bot/handlers/mention.py`): its Unix time and the UTC offset of the header timestamps. Reminder tool results carry each due time as Unix seconds for the same reason.
 - The models get none of the on-demand context filled in (links, memory notes, `how_i_work`). They get a short "Your tools" section in the system prompt instead (general rules, such as making independent calls in one turn; each tool is described only in its own definition, so nothing is sent twice) and fetch what they need with tools; see [Client tools](#client-tools).
 - Replies stream on both APIs: `StreamingReply` (`src/services/streaming_reply.py`) posts the reply as it arrives and edits it at most every 1.5 seconds, then edits in the final text with the cost. If the request fails, the partial message is deleted before the error reply.
-- There is no request/pipeline log table. Diagnostics go to the Python log (stdout and `logs/`), one JSON line per mention in `logs/mentions.jsonl` (`src/services/mention_log.py`) and, when `LOGFIRE_TOKEN` is set, traces in Logfire (`src/telemetry.py`).
+- There is no request/pipeline log table. Diagnostics go to the Python log (stdout and `logs/`), one JSON line per mention in `logs/mentions.jsonl` (`src/services/mention_log.py`) and, when `OTEL_EXPORTER_OTLP_HEADERS` holds a neon write token, traces in neon (`src/telemetry.py`).
 
 ## Client tools
 
@@ -237,7 +237,7 @@ A tool is left out when its dependency isn't configured (no `IRC_LOG` means no I
 | `paper_trade`, `paper_portfolio` | `src/services/paper_trading_service.py`: the trading game's ledger in Redis (10 players, $100k each, long-only stocks and options) over one Alpaca paper account; orders go only to the paper Trading API (`PAPER_URL` is fixed in code), fills are synced on every tool call and every 60s, and expiring options are sold before the close | `ALPACA_API_KEY`, `ALPACA_API_SECRET`, Redis |
 | `election_results` | `src/services/election_service.py`: civicAPI's public `race/search` (up to 500 fetched, then ranked by votes here, since its own order puts national races after regional ones) and `race/{id}`, retrying its 503s when overloaded. No key, no cache; every result credits civicAPI, which its terms require | — |
 | `how_i_work` | `src/prompts/how_i_work.txt` | — |
-| `query_run`, `query_schema_reference`, `query_find_exceptions_in_file`, `issue_list` (one channel only) | Logfire's MCP server through the Claude API's MCP connector, added by `AnthropicService`, so the bot can read its own logs | `LOGFIRE_READ_TOKEN`, `DISCORD_CHANNEL_ID` |
+| `query_run`, `query_schema_reference`, `query_find_exceptions_in_file`, `issue_list`, `search_logs`, `get_trace`, `logs_around`, `llm_usage`, `deploy_history`, `service_status`, `list_projects` (one channel only) | neon's MCP server through the Claude API's MCP connector, added by `AnthropicService`, so the bot can read its own logs | `NEON_READ_TOKEN`, `NEON_MCP_URL`, `DISCORD_CHANNEL_ID` |
 | `advisor` (sonnet and haiku) | the Claude API's advisor tool, added by `AnthropicService`: the API runs a stronger model (`claude-opus-5-5` for sonnet, `claude-sonnet-5-5` for haiku) on the transcript and returns its advice within the same request | — |
 
 ### Adding a tool
@@ -351,7 +351,7 @@ flowchart LR
 | `src/services/restart_handler.py` | Saves state and asks the deploy agent for a fresh release (exits with code 42 when there is none) | Debug `/restart` |
 | `src/services/announcement_service.py` | The "I'm back" message after a restart, with what changed | Debug restart announcements |
 | `src/services/mention_log.py` | One JSON line per mention in `logs/mentions.jsonl` | See what a mention cost and which tools it used |
-| `src/telemetry.py` | Logfire/OpenTelemetry tracing of the model, Discord and HTTP calls | Debug missing or noisy traces |
+| `src/telemetry.py` | Logfire SDK / OpenTelemetry tracing of the model, Discord and HTTP calls, exported to neon | Debug missing or noisy traces |
 | `src/services/memory_service.py` | Per-user memory | Understand the nightly job, `/memory` edits, and the notes added to mentions |
 | `src/db/memory_store.py` | Memory in Redis | Understand the memory keys and the 100 KB cap |
 | `src/db/redis_client.py` | Redis clients | Debug Redis connectivity |

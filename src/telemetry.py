@@ -1,7 +1,8 @@
-"""Tracing and logs through Pydantic Logfire (OpenTelemetry).
+"""Tracing and logs through the Logfire SDK (OpenTelemetry), exported to neon.
 
-:func:`setup_telemetry` runs once at startup (``main.py``). With a Logfire write token in
-``LOGFIRE_TOKEN`` (or ``LOGFIRE_API_KEY``) it sends:
+:func:`setup_telemetry` runs once at startup (``main.py``). With a neon write token in
+``OTEL_EXPORTER_OTLP_HEADERS`` (deployd sets the endpoint, service name and version) it sends
+over OTLP (and to Logfire's cloud too, only if a ``LOGFIRE_TOKEN`` is ever set again):
 
 - a span per Discord REST call (discord.py's aiohttp requests), with Discord's rate-limit headers,
 - a span per Claude and Gemini call, with the prompt, reply, tool calls, tokens and model,
@@ -331,10 +332,13 @@ def instrument_gemini() -> None:
     The bot always runs the newest google-genai, and the instrumentation's declared range can
     lag a major version behind; by default it then instruments nothing and logs an error. Its
     hooks are on SDK methods that have kept their names and shapes (checked against
-    google-genai 3.2 with instrumentation 1.3b0: generate_content and interactions.create both
-    return normally and produce spans with token counts), so the version check is skipped,
-    with a warning saying so. If a future SDK does break the hooks, set
-    GEMINI_TRACING_STRICT=true to go back to tracing only declared versions.
+    google-genai 3.6.1 with instrumentation 1.3b0, the newest, which still declares ``<3``:
+    generate_content and a streamed interactions.create both produce ``gen_ai.*`` spans with
+    token counts, and an inline image comes out as a note, not base64), so the version check
+    is skipped and an info line says so. The conflict's own text ("so nothing can be
+    instrumented") is left out of that line: with the check skipped, everything is. If a future
+    SDK does break the hooks, set GEMINI_TRACING_STRICT=true to go back to tracing only
+    declared versions.
     """
     kwargs: Dict[str, Any] = {}
     try:
@@ -348,7 +352,10 @@ def instrument_gemini() -> None:
         if os.environ.get("GEMINI_TRACING_STRICT", "").lower() in ("true", "1"):
             logger.warning("[telemetry] Gemini SDK calls aren't traced (GEMINI_TRACING_STRICT is on): %s", conflict)
             return
-        logger.warning("[telemetry] Tracing Gemini SDK calls on a version its instrumentation hasn't declared: %s", conflict)
+        logger.info(
+            "[telemetry] Tracing Gemini SDK calls anyway: the instrumentation declares %s, installed is %s",
+            getattr(conflict, "required", "?"), getattr(conflict, "found", "?"),
+        )
         kwargs["skip_dep_check"] = True
     logfire.instrument_google_genai(**kwargs)
 
