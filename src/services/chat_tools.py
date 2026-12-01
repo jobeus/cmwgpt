@@ -1832,7 +1832,7 @@ def build_mention_tools(
         tools.append(ChatTool(READ_MESSAGES_TOOL, read_messages, "reading back..."))
         tools.append(ChatTool(VIEW_IMAGES_TOOL, view_images, "looking at pictures..."))
         if message is not None:
-            tools.append(ChatTool(REACT_TOOL, react, "reacting..."))
+            tools.append(ChatTool(REACT_TOOL, react, "reacting...", ends_round=True))
     if giphy_api_key:
         tools.append(ChatTool(SEARCH_GIFS_TOOL, search_gifs, "looking for a gif..."))
         tools.append(ChatTool(POST_GIF_TOOL, post_gif, "attaching a gif..."))

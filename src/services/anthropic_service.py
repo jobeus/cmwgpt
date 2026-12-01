@@ -25,7 +25,7 @@ from src.services.chat_tools import image_block
 from src.services.cost_service import CLAUDE_DIRECT, note_stat, record_cost
 from src.services.tool_runner import (
     CODE_STATUS, MAX_TOOL_ROUNDS, SEARCH_RESULTS_STATUS, THINKING_STATUS, WEB_SEARCH_STATUS, ChatTool, ToolResult,
-    run_tool_call,
+    reply_is_done, run_tool_call,
 )
 from src.telemetry import image_links_ready
 from src.utils.message_utils import clean_reply, resolve_bot_id
@@ -698,8 +698,11 @@ class AnthropicService:
 
     async def _run_tool_calls(
         self, response: Any, client_tools: Dict[str, ChatTool], on_status: Callable[[str], None],
-    ) -> Tuple[List[Dict[str, Any]], float, List[discord.File]]:
-        """Run ``response``'s client tool calls concurrently. Returns ``(tool_result blocks, cost, files)``.
+    ) -> Tuple[List[Dict[str, Any]], float, List[discord.File], bool]:
+        """Run ``response``'s client tool calls concurrently.
+
+        Returns ``(tool_result blocks, cost, files, done)``; ``done`` when the reply needs no
+        follow-up request (see :func:`reply_is_done`).
 
         Results, costs and files come back in the order the model made the calls.
         """
@@ -719,7 +722,9 @@ class AnthropicService:
             if result.is_error:
                 entry["is_error"] = True
             results.append(entry)
-        return results, cost, files
+        done = reply_is_done(client_tools, [getattr(b, "name", "") for b in blocks], outcomes,
+                             _response_text(response))
+        return results, cost, files, done
 
     async def get_chat_completion(
         self,
@@ -875,9 +880,13 @@ class AnthropicService:
                     break
                 if response_text:
                     texts.append(clean_reply(response_text, bot_id=resolved_bot_id))
-                results, cost, new_files = await self._run_tool_calls(response, client_tools, status)
+                results, cost, new_files, done = await self._run_tool_calls(response, client_tools, status)
                 total_cost += cost
                 files += new_files
+                if done:
+                    # Only reactions next to a finished reply: it's posted as is (texts holds it).
+                    texts.pop()
+                    break
                 api_messages = _with_tool_round_breakpoint(
                     _with_assistant_content(sent_messages, response.content) + [{"role": "user", "content": results}]
                 )

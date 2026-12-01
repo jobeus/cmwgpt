@@ -871,6 +871,49 @@ class TestClientTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply, {"text": "On it.\n\nCame out great.", "files": [image]})
         self.assertAlmostEqual(cost, 0.5 + 2 * _usage_cost(_usage(), DIRECT_MODELS["sonnet"]))
 
+    def react_tool(self, result=None):
+        definition = {"name": "react", "input_schema": {"type": "object", "properties": {}}}
+        return ChatTool(definition, AsyncMock(return_value=result or text_result("Reacted.")),
+                        "reacting...", ends_round=True)
+
+    async def test_a_reaction_next_to_a_finished_reply_ends_it(self):
+        # 2026-12-01: the reply plus a react call, then the model wrote the reply again after
+        # "Reacted." and both were posted.
+        call = SimpleNamespace(type="tool_use", id="toolu_1", name="react", input={"emoji": "kekw"})
+        first = _response(stop_reason="tool_use", content=[SimpleNamespace(type="text", text="Good one."), call])
+        service, client = self.make_service(first, _response("Good one."))
+        tool = self.react_tool()
+
+        reply, _ = await service.get_chat_completion(model="sonnet", messages=USER, tools=[tool])
+
+        self.assertEqual(reply, "Good one.")
+        tool.run.assert_awaited_once()
+        self.assertEqual(client.beta.messages.create.await_count, 1)
+
+    async def test_a_reaction_with_no_reply_yet_asks_again(self):
+        call = SimpleNamespace(type="tool_use", id="toolu_1", name="react", input={"emoji": "kekw"})
+        service, client = self.make_service(_response(stop_reason="tool_use", content=[call]), _response("Ha."))
+
+        reply, _ = await service.get_chat_completion(model="sonnet", messages=USER, tools=[self.react_tool()])
+
+        self.assertEqual(reply, "Ha.")
+        self.assertEqual(client.beta.messages.create.await_count, 2)
+
+    async def test_a_failed_reaction_or_another_tool_asks_again(self):
+        for tools, names in (
+            ([self.react_tool(text_result("Unknown emoji.", is_error=True))], ["react"]),
+            ([self.react_tool(), self.tool()], ["react", "recall_channel"]),
+        ):
+            with self.subTest(names=names):
+                calls = [SimpleNamespace(type="tool_use", id=f"toolu_{n}", name=n, input={}) for n in names]
+                first = _response(stop_reason="tool_use", content=[SimpleNamespace(type="text", text="Hm."), *calls])
+                service, client = self.make_service(first, _response("Right."))
+
+                reply, _ = await service.get_chat_completion(model="sonnet", messages=USER, tools=tools)
+
+                self.assertEqual(reply, "Hm.\n\nRight.")
+                self.assertEqual(client.beta.messages.create.await_count, 2)
+
     async def test_a_rounds_tool_calls_run_side_by_side_in_order(self):
         calls = [
             SimpleNamespace(type="tool_use", id="toolu_1", name="slow", input={}),

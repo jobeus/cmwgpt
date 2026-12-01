@@ -7,7 +7,7 @@ APIs ask for tool calls and take results differently, and runs each call through
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Mapping
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Sequence
 
 import discord
 import logfire
@@ -49,6 +49,19 @@ class ChatTool:
     run: Callable[[Dict[str, Any]], Awaitable[ToolResult]]
     # What the reply preview says while the call runs, like "drawing...".
     status: str
+    # A side effect next to the reply (react): when a round's calls are all to such tools, all
+    # worked, and the model already wrote its reply, that text is the reply and nobody asks the
+    # model again. Asking again had it write the whole reply a second time, posted twice.
+    ends_round: bool = False
+
+
+def reply_is_done(
+    tools: Mapping[str, ChatTool], names: Sequence[str], results: Sequence[ToolResult], text: str,
+) -> bool:
+    """Whether a tool round needs no follow-up request: see :attr:`ChatTool.ends_round`."""
+    return bool(text.strip()) and bool(names) and all(
+        name in tools and tools[name].ends_round and not result.is_error
+        for name, result in zip(names, results, strict=True))
 
 
 def text_result(text: str, *, is_error: bool = False) -> ToolResult:

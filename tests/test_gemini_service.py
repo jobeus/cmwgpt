@@ -395,6 +395,23 @@ class TestGeminiService(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(service._get_previous_interaction_id(5, "hydrogen"), "int-2")
 
+    async def test_a_reaction_next_to_a_finished_reply_ends_it(self):
+        """Asking again after "Reacted." had the model write the whole reply a second time."""
+        service = self.make_service()
+        service._client = _client(
+            _reply("Good one.", calls=[("call_a", "react", {"q": "kekw"})]), _reply("Good one."))
+        react = AsyncMock(return_value=text_result("Reacted."))
+        tool = ChatTool(_tool("react", react).definition, react, "reacting...", ends_round=True)
+
+        reply, _ = await service.get_chat_completion(
+            model="hydrogen", messages=[{"role": "user", "content": "Hi"}], channel_id=5, tools=[tool])
+
+        self.assertEqual(reply, "Good one.")
+        react.assert_awaited_once()
+        self.assertEqual(len(service._client.sent), 1)
+        # The interaction waits on a result nobody sends, so the next mention starts fresh.
+        self.assertIsNone(service._get_previous_interaction_id(5, "hydrogen"))
+
     async def test_tool_rounds_are_capped(self):
         service = self.make_service()
         rounds = [_reply("", interaction_id=f"int-{i}", calls=[(f"c{i}", "lookup", {"q": "x"})])
