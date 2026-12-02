@@ -6,7 +6,7 @@ Pillow>=13.0.0
 youtube-transcript-api>=1.2.4
 beautifulsoup4>=4.15.0
 trafilatura>=2.4.0
-yt-dlp>=2026.8.19
+yt-dlp>=2026.11.23
 google-genai>=2.32.0
 redis>=8.1.0
 # The IRC log search runs the model's regexes with it: unlike re, it lets go of the GIL while
