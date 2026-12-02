@@ -27,7 +27,7 @@ from src.services.cost_service import GEMINI_DIRECT, note_stat, record_cost
 from src.services.image_service import ImageModel, ImageOptions, ImageResult
 from src.services.tool_runner import (
     CODE_STATUS, MAX_TOOL_ROUNDS, READING_LINKS_STATUS, SEARCH_RESULTS_STATUS, THINKING_STATUS, WATCHING_STATUS,
-    WEB_SEARCH_STATUS, ChatTool, ToolResult, run_tool_call,
+    WEB_SEARCH_STATUS, ChatTool, ToolResult, reply_is_done, run_tool_call,
 )
 from src.telemetry import image_links_ready
 from src.utils.message_utils import clean_reply, resolve_bot_id
@@ -710,6 +710,10 @@ class GeminiService:
                     files += outcome.files
                     watched_video = watched_video or any(b.get("type") == "video" for b in outcome.content)
                     results.append(function_result(call, outcome))
+                if reply_is_done(client_tools, [call["name"] for call in response.calls], outcomes, response.text or ""):
+                    # Only reactions next to a finished reply: it's posted as is.
+                    texts.pop()
+                    break
                 kwargs["input"] = results
                 kwargs["previous_interaction_id"] = response.id
                 tool_rounds += 1
