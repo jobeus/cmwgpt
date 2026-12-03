@@ -39,8 +39,13 @@ jobs:
         # personal repo, so it approves the PR itself ("Allow GitHub Actions to create and
         # approve pull requests" must stay on in Settings → Actions → General).
         gh pr review "$pr" --approve --body "CI passed on $SHA; auto-approving Dependabot bump."
-        # --match-head-commit: only merge the commit CI actually tested.
-        gh pr merge "$pr" --squash --delete-branch --match-head-commit "$SHA"
+        # --match-head-commit: only merge the commit CI actually tested. Retries because
+        # several Dependabot PRs pass CI at once and race ("Base branch was modified").
+        for i in 1 2 3 4 5 6; do
+          gh pr merge "$pr" --squash --delete-branch --match-head-commit "$SHA" && exit 0
+          sleep $((i * 10))
+        done
+        exit 1
 
     - name: Deploy via CI on main
       # Only Python dependency bumps change what the bot runs.
