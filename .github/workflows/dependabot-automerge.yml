@@ -1,6 +1,6 @@
 name: Dependabot auto-merge
 
-# Merges a Dependabot PR once CI has passed on it, then re-runs CI on main so its deploy job
+# Approves and merges a Dependabot PR once CI has passed on it, then re-runs CI on main so its deploy job
 # tells the bot to update. (A merge made with GITHUB_TOKEN fires no push workflows itself;
 # workflow_dispatch is the exception.)
 on:
@@ -35,6 +35,10 @@ jobs:
           echo "No open Dependabot PR for $BRANCH"
           exit 0
         fi
+        # main's ruleset needs one approving review; Actions can't bypass rulesets on a
+        # personal repo, so it approves the PR itself ("Allow GitHub Actions to create and
+        # approve pull requests" must stay on in Settings → Actions → General).
+        gh pr review "$pr" --approve --body "CI passed on $SHA; auto-approving Dependabot bump."
         # --match-head-commit: only merge the commit CI actually tested.
         gh pr merge "$pr" --squash --delete-branch --match-head-commit "$SHA"
 
