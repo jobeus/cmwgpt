@@ -11,5 +11,5 @@ google-genai>=3.6.1
 redis>=8.2.0
 # The IRC log search runs the model's regexes with it: unlike re, it lets go of the GIL while
 # matching (so a slow pattern can't freeze the event loop) and can time a pattern out.
-regex>=2026.11.25
+regex>=2026.11.30
 logfire[httpx,redis,google-genai,system-metrics,aiohttp-client]>=6.1.0
