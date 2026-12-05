@@ -27,6 +27,21 @@ EMOJIS = {
 }
 
 
+# The Anthropic SDK's DEBUG line "Request options" prints each request whole, and the logs tool's
+# MCP server rides in that request with its token (mcp_servers[].authorization_token), so the
+# token was written to the log file on every call. The dump is kept (it is the only record of a
+# whole prompt); the token's value is not.
+_CONNECTOR_TOKEN = re.compile(r"""(["']authorization_token["']\s*:\s*["'])[^"']+""")
+REDACTED = "[redacted]"
+
+
+def redact_secrets(text: str) -> str:
+    """``text`` with the value of every ``authorization_token`` field replaced."""
+    if "authorization_token" not in text:
+        return text
+    return _CONNECTOR_TOKEN.sub(rf"\g<1>{REDACTED}", text)
+
+
 class ColoredEmojiFormatter(logging.Formatter):
     """Custom format with color and emojis"""
 
@@ -42,7 +57,7 @@ class ColoredEmojiFormatter(logging.Formatter):
         record_copy.msg = f"{color}{msg}{COLORS['RESET']}"
         record_copy.name = f"\033[95m{record_copy.name}{COLORS['RESET']}"
 
-        return super().format(record_copy)
+        return redact_secrets(super().format(record_copy))
 
 
 def setup_logger():
@@ -61,7 +76,7 @@ def setup_logger():
         def format(self, record):
             msg = super().format(record)
             ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
-            return ansi_escape.sub('', msg)
+            return redact_secrets(ansi_escape.sub('', msg))
 
     file_format = ANSIStripperFormatter('%(asctime)s - %(levelname)s - [%(name)s] - %(message)s')
 
