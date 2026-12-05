@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 
-from src.services.paste_service import PasteService
+from src.services.paste_service import PasteService, readable_timestamp, with_times
 
 
 class FakeResponse:
@@ -84,6 +84,37 @@ class TestPasteService(unittest.IsolatedAsyncioTestCase):
         service.set_name_resolver(lambda user_id, guild_id: 1 / 0)
         with self.assertLogs("src.services.paste_service", "WARNING"):
             self.assertEqual(service.with_names("hi <@111>"), "hi <@111>")
+
+    def test_discord_timestamps_are_written_in_every_style(self):
+        """2026-12-05 22:04:05 UTC is 3:04:05 PM MST; 2026-07-04 18:00 UTC is noon MDT."""
+        winter, summer = 1796508245, 1783188000
+        self.assertEqual(readable_timestamp(winter, "t"), "3:04 PM MST")
+        self.assertEqual(readable_timestamp(winter, "T"), "3:04:05 PM MST")
+        self.assertEqual(readable_timestamp(winter, "d"), "12/05/2026")
+        self.assertEqual(readable_timestamp(winter, "D"), "December 5, 2026")
+        self.assertEqual(readable_timestamp(winter, "f"), "December 5, 2026 3:04 PM MST")
+        self.assertEqual(readable_timestamp(winter), "December 5, 2026 3:04 PM MST")
+        self.assertEqual(readable_timestamp(winter, "F"), "Saturday, December 5, 2026 3:04 PM MST")
+        self.assertEqual(readable_timestamp(winter, "R"), "Saturday, December 5, 2026 3:04 PM MST")
+        self.assertEqual(readable_timestamp(winter, "q"), "December 5, 2026 3:04 PM MST")
+        self.assertEqual(readable_timestamp(summer, "t"), "12:00 PM MDT")
+
+    def test_with_times_rewrites_timestamps_and_leaves_the_rest(self):
+        self.assertEqual(
+            with_times("lunch <t:1796508245:t>, not <t:abc> or <t:9999999999999:F>"),
+            "lunch 3:04 PM MST, not <t:abc> or <t:9999999999999:F>",
+        )
+
+    async def test_uploads_write_timestamps_out(self):
+        class FakeClient:
+            async def post(self, url, content):
+                self.last_content = content
+                return FakeResponse(201, "https://paste.jobe.wtf/abc123")
+
+        fake_client = FakeClient()
+        service = PasteService(client_factory=lambda timeout: FakeClientContext(fake_client))
+        await service.upload_markdown("due <t:1796508245:D>")
+        self.assertEqual(fake_client.last_content, b"due December 5, 2026")
 
     async def test_upload_markdown_raises_on_non_201_status(self):
         class FakeClient:
