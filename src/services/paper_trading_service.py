@@ -1,18 +1,25 @@
 """
-Paper Trading Service - A stock and option trading game on one Alpaca paper account.
+Paper Trading Service - A stock, option and crypto trading game on one Alpaca paper account.
 
 The Alpaca account holds $1M of play money and knows nothing about Discord users, so the game keeps its own
 ledger. Up to ``MAX_PLAYERS`` people get ``ALLOWANCE`` each; someone becomes a player the first time they ask
 for a trade. Every order is sent to Alpaca's paper account and recorded here against the player who asked,
 and their cash and holdings change only by what Alpaca reports as filled, at the price it filled at.
 
-The game is long-only: buying, and selling what you hold. A buy sets cash aside until it fills or ends (a
+Stocks, options and coins priced in dollars (``BTC/USD``) can be traded. The game is long-only: buying,
+and selling what you hold. A buy sets cash aside until it fills or ends (a
 market buy sets aside the current price plus a buffer), and a sell sets the shares aside, so a player can't
 spend the same money or sell the same shares twice. All orders are day orders. A limit order on a stock is
 sent with ``extended_hours``, so it can fill in Alpaca's 24/5 sessions: pre-market (4am), regular hours,
 after-hours and overnight (8pm-4am Eastern, Sunday to Friday), until it expires at 8pm Eastern. Market
 orders and option orders only trade in regular hours; one placed while the market is closed waits for the
-next open.
+next open. Coins trade around the clock, and their orders are good until cancelled.
+
+Stock splits come from Alpaca's corporate actions: from 8pm Eastern the evening before a split's ex-date
+(when the overnight session for that day starts) every player's shares are multiplied by its ratio, and
+moved to the new ticker if it has one; what they paid stays the same. Options on a split stock aren't
+adjusted. Alpaca takes its crypto fee out of the coins a buy receives, so when the account holds slightly
+fewer coins than the players do, each player's holding is scaled down to match.
 
 Options are never exercised. Shortly before the close on its expiration day an option still held is sold at
 market, and one that got past that is written off at $0.
@@ -27,6 +34,9 @@ Redis keys:
 - ``cmwgpt:paper:orders:open`` - hash, order number -> JSON order still working at Alpaca
 - ``cmwgpt:paper:orders:done:<user_id>`` - list of that player's last ``MAX_DONE_ORDERS`` finished orders
 - ``cmwgpt:paper:orders:next`` - counter for order numbers
+- ``cmwgpt:paper:splits:applied`` - set of the Alpaca corporate-action IDs of splits already applied
+- ``cmwgpt:paper:splits:since`` - the first trade date whose splits are applied (the day after the game
+  started watching for them, so a split from before then is never applied to shares bought after it)
 """
 
 import asyncio
@@ -34,15 +44,15 @@ import json
 import logging
 import time
 from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import redis.asyncio as aioredis
 
 from src.db.redis_client import KEY_PREFIX, get_async_redis
 from src.services.alpaca_service import (
-    MARKET_ZONE, OPTION_MULTIPLIER, AlpacaClient, AlpacaError, OptionContract, clean_symbol, is_stock_symbol,
-    parse_option,
+    MARKET_ZONE, OPTION_MULTIPLIER, AlpacaClient, AlpacaError, OptionContract, Split, clean_symbol,
+    is_crypto_symbol, is_stock_symbol, parse_option, same_symbol,
 )
 from src.telemetry import routine_span
 from src.utils.discord_error_utils import concise_error
@@ -62,12 +72,19 @@ EXPIRY_SELL_BEFORE_CLOSE = timedelta(minutes=30)
 MAX_DONE_ORDERS = 20
 SHOWN_DONE_ORDERS = 8
 FINAL_STATUSES = {"filled", "canceled", "expired", "rejected"}
+# A crypto holding is scaled down to what the account holds only when the gap is at most this fraction,
+# the size of a fee; a bigger one is left for the leaderboard to flag.
+CRYPTO_FEE_GAP = Decimal("0.01")
+# How far back to look for splits not yet applied.
+SPLIT_LOOKBACK = timedelta(days=30)
 
 _CENT = Decimal("0.01")
 _SHARE = Decimal("0.000000001")
 _PLAYERS_KEY = f"{KEY_PREFIX}paper:players"
 _OPEN_KEY = f"{KEY_PREFIX}paper:orders:open"
 _NEXT_KEY = f"{KEY_PREFIX}paper:orders:next"
+_SPLITS_KEY = f"{KEY_PREFIX}paper:splits:applied"
+_SPLITS_SINCE_KEY = f"{KEY_PREFIX}paper:splits:since"
 
 Order = Dict[str, Any]
 
@@ -104,6 +121,14 @@ def _qty(value: Decimal) -> str:
     return f"{value.normalize():f}"
 
 
+def unit_money(value: Any) -> str:
+    """A price per share, contract or coin: cents, or more digits under a dollar."""
+    d = _d(value)
+    if d >= 1 or d == 0:
+        return money(d)
+    return "$" + f"{d:.10f}".rstrip("0").ljust(4, "0")
+
+
 def _percent(now: Decimal, before: Decimal) -> str:
     return f"{(now - before) / before * 100:+.2f}%" if before else "n/a"
 
@@ -113,6 +138,8 @@ def _multiplier(symbol: str) -> int:
 
 
 def _units(symbol: str, quantity: Decimal) -> str:
+    if is_crypto_symbol(symbol):
+        return f"{_qty(quantity)} {symbol.split('/')[0]}"
     unit = "contract" if parse_option(symbol) else "share"
     return f"{_qty(quantity)} {unit}{'' if quantity == 1 else 's'}"
 
@@ -125,7 +152,7 @@ def _name(symbol: str) -> str:
 def _describe_order(order: Order) -> str:
     """An order in a line: what was asked, then what became of it."""
     size = f"{money(order['dollars'])} of" if _d(order.get("dollars")) else _units(order["symbol"], _d(order["qty"]))
-    kind = f"limit {money(order['limit'])}" if _d(order.get("limit")) else "market"
+    kind = f"limit {unit_money(order['limit'])}" if _d(order.get("limit")) else "market"
     text = f"#{order['no']} {order['side']} {size} {order['symbol']} ({kind})"
     if order.get("auto"):
         text += " [sold automatically before expiration]"
@@ -133,7 +160,7 @@ def _describe_order(order: Order) -> str:
     if filled:
         price = _d(order["filled_cash"]) / filled / _multiplier(order["symbol"])
         text += f": {'filled' if status == 'filled' else status + ', filled so far'} " \
-                f"{_units(order['symbol'], filled)} at {money(price)} = {money(order['filled_cash'])}"
+                f"{_units(order['symbol'], filled)} at {unit_money(price)} = {money(order['filled_cash'])}"
     else:
         text += f": {status}, nothing filled"
     return text
@@ -187,9 +214,22 @@ class PaperStore:
     async def done_orders(self, user_id: int) -> List[Dict[str, Any]]:
         return [json.loads(raw) for raw in await self._redis.lrange(_done_key(user_id), 0, SHOWN_DONE_ORDERS - 1)]
 
+    async def split_applied(self, split_id: str) -> bool:
+        return bool(await self._redis.sismember(_SPLITS_KEY, split_id))
+
+    async def mark_split(self, split_id: str) -> None:
+        await self._redis.sadd(_SPLITS_KEY, split_id)
+
+    async def splits_since(self) -> Optional[date]:
+        raw = await self._redis.get(_SPLITS_SINCE_KEY)
+        return date.fromisoformat(raw) if raw else None
+
+    async def set_splits_since(self, day: date) -> None:
+        await self._redis.set(_SPLITS_SINCE_KEY, day.isoformat())
+
     async def wipe(self) -> None:
         """Forget every player, holding and order. Order numbers carry on."""
-        keys = [_PLAYERS_KEY, _OPEN_KEY]
+        keys = [_PLAYERS_KEY, _OPEN_KEY, _SPLITS_KEY, _SPLITS_SINCE_KEY]
         for user_id in await self.players():
             keys += [_positions_key(user_id), _done_key(user_id)]
         await self._redis.delete(*keys)
@@ -215,6 +255,8 @@ class PaperTradingService:
         # One trade or sync at a time, so two can't spend the same cash.
         self._lock = asyncio.Lock()
         self._task: Optional[asyncio.Task] = None
+        # The trade date and hour splits were last looked up in.
+        self._splits_checked: Optional[Tuple[date, int]] = None
 
     def start(self) -> None:
         if self._is_testing or (self._task and not self._task.done()):
@@ -254,6 +296,85 @@ class PaperTradingService:
                 continue
             # Alpaca no longer knowing an order means it will never fill.
             await self._apply(order, remote or {"status": "canceled"})
+        # After the fills, so shares bought before a split that only now get recorded are split too.
+        await self._apply_splits()
+        await self._match_crypto_fees()
+
+    async def _holdings(self) -> Dict[int, Dict[str, Dict[str, Any]]]:
+        return {user_id: await self._store.positions(user_id) for user_id in await self._store.players()}
+
+    def _trade_date(self) -> date:
+        """The trading day it is: from 8pm Eastern, when its overnight session starts, the next day."""
+        return (self._now().astimezone(MARKET_ZONE) + timedelta(hours=4)).date()
+
+    # -- splits and fees ---------------------------------------------------------------
+
+    async def _apply_splits(self) -> None:
+        """Split players' shares for every split whose ex-date has come, once each. Looked up once an hour."""
+        day = self._trade_date()
+        if self._splits_checked == (day, self._now().hour):
+            return
+        since = await self._store.splits_since()
+        if since is None:
+            since = day + timedelta(days=1)
+            await self._store.set_splits_since(since)
+        holdings = await self._holdings()
+        stocks = sorted({s for positions in holdings.values() for s in positions if is_stock_symbol(s)})
+        try:
+            splits = await self.client.splits(stocks, max(since, day - SPLIT_LOOKBACK), day)
+        except AlpacaError as e:
+            logger.warning("[paper] Couldn't look up stock splits, will retry: %s", e)
+            return
+        for split in sorted(splits, key=lambda sp: sp.ex_date):
+            if since <= split.ex_date <= day and not await self._store.split_applied(split.id):
+                await self._apply_split(split, holdings)
+                await self._store.mark_split(split.id)
+        self._splits_checked = (day, self._now().hour)
+
+    async def _apply_split(self, split: Split, holdings: Dict[int, Dict[str, Dict[str, Any]]]) -> None:
+        for user_id, positions in holdings.items():
+            position = positions.pop(split.symbol, None)
+            if position is None:
+                continue
+            before = _d(position["qty"])
+            after = (before * split.ratio).quantize(_SHARE, rounding=ROUND_DOWN)
+            merged = positions.get(split.new_symbol) or {"qty": "0", "cost": "0"}
+            new = {"qty": str(_d(merged["qty"]) + after), "cost": str(_d(merged["cost"]) + _d(position["cost"]))}
+            positions[split.new_symbol] = new
+            await self._store.save_position(user_id, split.symbol, None)
+            await self._store.save_position(user_id, split.new_symbol, new)
+            await self._store.add_done(user_id, {"note": f"{split.describe()}: {_units(split.symbol, before)} "
+                                                 f"became {_units(split.new_symbol, after)}"})
+            logger.info("[paper] %s: %s, %s -> %s", user_id, split.describe(), _qty(before), _qty(after))
+
+    async def _match_crypto_fees(self) -> None:
+        """Scale players' coins down to what the account holds when Alpaca's buy fees left it a little short."""
+        holdings = await self._holdings()
+        ours: Dict[str, Decimal] = {}
+        for positions in holdings.values():
+            for symbol, position in positions.items():
+                if is_crypto_symbol(symbol):
+                    ours[symbol] = ours.get(symbol, Decimal(0)) + _d(position["qty"])
+        if not ours:
+            return
+        selling = {o["symbol"] for o in await self._store.open_orders() if o["side"] == "sell"}
+        try:
+            theirs = {same_symbol(str(p.get("symbol"))): _d(p.get("qty")) for p in await self.client.positions()}
+        except AlpacaError as e:
+            logger.warning("[paper] Couldn't compare coins with the account: %s", e)
+            return
+        for symbol, total in ours.items():
+            held = theirs.get(same_symbol(symbol), Decimal(0))
+            # An open sell can fill between the two reads, so that symbol waits for the next check.
+            if symbol in selling or not 0 < held < total or (total - held) / total > CRYPTO_FEE_GAP:
+                continue
+            for user_id, positions in holdings.items():
+                if symbol in positions:
+                    position = positions[symbol]
+                    position["qty"] = str((_d(position["qty"]) * held / total).quantize(_SHARE, rounding=ROUND_DOWN))
+                    await self._store.save_position(user_id, symbol, position)
+            logger.info("[paper] %s: players held %s, the account %s; scaled down for fees", symbol, _qty(total),
+                        _qty(held))
 
     async def _apply(self, order: Order, remote: Dict[str, Any]) -> Order:
         """Record what Alpaca says about ``order``: move cash and shares for anything newly filled."""
@@ -327,16 +448,19 @@ class PaperTradingService:
         self, user_id: int, side: str, symbol: str, quantity: Decimal, dollars: Decimal, limit: Decimal,
     ) -> str:
         contract = parse_option(symbol)
-        if contract is None and not is_stock_symbol(symbol):
-            raise PaperTradeError(f"'{symbol}' isn't a stock ticker or an option symbol like AAPL261120C00230000.")
+        coin = is_crypto_symbol(symbol)
+        if contract is None and not coin and not is_stock_symbol(symbol):
+            raise PaperTradeError(f"'{symbol}' isn't a stock ticker, an option symbol like AAPL261120C00230000 or "
+                                  "a coin priced in dollars like BTC/USD.")
         if side not in ("buy", "sell") or min(quantity, dollars, limit) < 0:
             raise PaperTradeError("Give a side of buy or sell, and amounts that aren't negative.")
         quantity, dollars = quantity.quantize(_SHARE), _cents(dollars)
-        limit = limit.quantize(_CENT if limit >= 1 else Decimal("0.0001"))
+        limit = limit.quantize(_CENT if limit >= 1 and not coin else _SHARE if coin else Decimal("0.0001"))
         if contract and quantity != quantity.to_integral_value():
             raise PaperTradeError("Options trade in whole contracts.")
         if dollars and (contract or limit or side == "sell"):
-            raise PaperTradeError("A dollar amount only works for buying a stock at market. Give a quantity instead.")
+            raise PaperTradeError("A dollar amount only works for buying a stock or coin at market. Give a quantity "
+                                  "instead.")
 
         await self._sync()
         players = await self._store.players()
@@ -356,7 +480,9 @@ class PaperTradingService:
             if price is None and (contract is None or not limit):
                 raise PaperTradeError(
                     f"There's no quote for {symbol}. " + ("Check the symbol against an option chain, or give a "
-                                                          "limit price." if contract else "Check the ticker."))
+                                                          "limit price." if contract else
+                                                          "Check that Alpaca trades that coin." if coin else
+                                                          "Check the ticker."))
             if dollars:
                 reserved = dollars
             elif limit:
@@ -387,11 +513,13 @@ class PaperTradingService:
             if quantity > free_shares:
                 raise PaperTradeError(f"The player only has {_units(symbol, free_shares)} of {symbol} free to sell.")
 
-        # Alpaca trades stocks 24/5, but outside regular hours only limit orders, and never options.
-        extended = bool(limit) and contract is None
+        # Alpaca trades stocks 24/5, but outside regular hours only limit orders, and never options. Coins
+        # trade around the clock, with good-till-cancelled orders (Alpaca takes no day orders for them).
+        extended = bool(limit) and is_stock_symbol(symbol)
         number = await self._store.next_order_no()
         request: Dict[str, Any] = {
-            "symbol": symbol, "side": side, "type": "limit" if limit else "market", "time_in_force": "day",
+            "symbol": symbol, "side": side, "type": "limit" if limit else "market",
+            "time_in_force": "gtc" if coin else "day",
             "client_order_id": f"cmwgpt-{user_id}-{number}",
         }
         if dollars:
@@ -414,7 +542,10 @@ class PaperTradingService:
         lines = [("The player just joined the game with " + money(ALLOWANCE) + ". ") if joined else ""]
         lines[0] += _describe_order(order)
         if order["status"] not in FINAL_STATUSES:
-            if extended:
+            if coin:
+                lines.append("It's still open. Coins trade around the clock, and the order stays good until it "
+                             "fills or is cancelled.")
+            elif extended:
                 lines.append(
                     "It's still open. It's a limit order on a stock, so it can fill in any session, 24 hours a day "
                     "Sunday 8pm to Friday 8pm Eastern (pre-market, regular, after-hours and overnight), and "
@@ -527,8 +658,8 @@ class PaperTradingService:
             value = _cents(mark * held * _multiplier(symbol)) if mark else cost
             worth += value
             average = cost / held / _multiplier(symbol)
-            holdings.append((value, f"{_name(symbol)}: {_units(symbol, held)}, avg cost {money(average)}, "
-                             + (f"now {money(mark)}, worth {money(value)} ({_percent(value, cost)})" if mark
+            holdings.append((value, f"{_name(symbol)}: {_units(symbol, held)}, avg cost {unit_money(average)}, "
+                             + (f"now {unit_money(mark)}, worth {money(value)} ({_percent(value, cost)})" if mark
                                 else f"no quote, counted at cost {money(cost)}")))
         head = f"<@{user_id}>: worth {money(worth)} ({_percent(worth, ALLOWANCE)} on {money(ALLOWANCE)})"
         if not detail:
@@ -580,12 +711,18 @@ class PaperTradingService:
 
     async def _drift(self, holdings: Dict[int, Dict[str, Dict[str, Any]]]) -> str:
         """Whether the players' holdings add up to what the Alpaca account holds."""
+        # Keyed the same for both, since Alpaca's positions spell BTC/USD as BTCUSD; shown as the ledger has it.
         ours: Dict[str, Decimal] = {}
+        names: Dict[str, str] = {}
         for positions in holdings.values():
             for symbol, position in positions.items():
-                ours[symbol] = ours.get(symbol, Decimal(0)) + _d(position["qty"])
+                key = names.setdefault(same_symbol(symbol), symbol)
+                ours[key] = ours.get(key, Decimal(0)) + _d(position["qty"])
         try:
-            theirs = {str(p.get("symbol")): _d(p.get("qty")) for p in await self.client.positions()}
+            theirs: Dict[str, Decimal] = {}
+            for p in await self.client.positions():
+                key = names.get(same_symbol(str(p.get("symbol"))), str(p.get("symbol")))
+                theirs[key] = _d(p.get("qty"))
         except AlpacaError as e:
             return f"Couldn't compare the ledger with the Alpaca account: {e}"
         off = [f"{s} (ledger {_qty(ours.get(s, Decimal(0)))}, Alpaca {_qty(theirs.get(s, Decimal(0)))})"
@@ -593,7 +730,8 @@ class PaperTradingService:
                if abs(ours.get(s, Decimal(0)) - theirs.get(s, Decimal(0))) > Decimal("0.000001")]
         if off:
             return ("The ledger doesn't match the Alpaca account for: " + ", ".join(off)
-                    + ". A stock split, or a trade made outside the bot, does that; it needs fixing by hand.")
+                    + ". A split Alpaca handled differently, an option on a split stock, or a trade made outside the "
+                    "bot does that; it needs fixing by hand.")
         return "The ledger matches the Alpaca account's holdings."
 
     async def reset(self) -> str:
@@ -601,6 +739,7 @@ class PaperTradingService:
         async with self._lock:
             await self.client.close_everything()
             await self._store.wipe()
+            self._splits_checked = None
             logger.warning("[paper] The game was reset")
             return ("The game is reset: every player and holding is forgotten and all 10 seats are open. Alpaca was "
                     "told to cancel every order and sell every position (when the market is closed the sells wait "

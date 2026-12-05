@@ -148,3 +148,88 @@ class TestMarketDataText(unittest.IsolatedAsyncioTestCase):
         client, _ = _client({"/v2/stocks/snapshots": {}}, [0.0])
         with self.assertRaises(AlpacaError):
             await alpaca.chain_text(client, "ZZZZ", "call", "", 0, 0, TODAY)
+
+
+BTC = {
+    "latestTrade": {"p": 50000.5, "t": "2026-11-12T20:59:59Z"},
+    "latestQuote": {"bp": 50000.0, "ap": 50001.0, "t": "2026-11-12T20:59:59Z"},
+    "dailyBar": {"h": 51000.0, "l": 49000.0, "c": 50000.5},
+    "prevDailyBar": {"c": 48000.0},
+}
+
+
+class TestCryptoAndExtras(unittest.IsolatedAsyncioTestCase):
+    def test_coin_symbols(self):
+        self.assertEqual(alpaca.clean_symbol("btc-usd"), "BTC/USD")
+        self.assertTrue(alpaca.is_crypto_symbol("BTC/USD"))
+        self.assertFalse(alpaca.is_crypto_symbol("BTC"))  # a stock ticker (an ETF), not the coin
+        self.assertFalse(alpaca.is_stock_symbol("BTC/USD"))
+        self.assertEqual(alpaca.same_symbol("BTC/USD"), "BTCUSD")
+
+    async def test_coin_quotes_and_prices(self):
+        client, api = _client({"/v1beta3/crypto/us/snapshots": {"snapshots": {"BTC/USD": BTC}}}, [0.0])
+        self.assertEqual(await client.prices(["BTC/USD"]), {"BTC/USD": Decimal("50000.5")})
+        text = await alpaca.quote_text(client, ["BTC/USD"])
+        self.assertIn("BTC/USD: $50,000.50 (+4.17% vs prev close $48,000.00) · bid $50,000.00 ask $50,001.00", text)
+        self.assertIn("day (UTC) $49,000.00–$51,000.00", text)
+        self.assertEqual(api.requests[0].url.params["symbols"], "BTC/USD")
+
+    async def test_coin_history(self):
+        bars = [{"t": "2026-10-12T00:00:00Z", "c": 0.00001, "h": 0.00002, "l": 0.000009},
+                {"t": "2026-11-11T00:00:00Z", "c": 0.00002, "h": 0.00002, "l": 0.00001}]
+        client, api = _client({"/v1beta3/crypto/us/bars": {"bars": {"SHIB/USD": bars}}}, [0.0])
+        text = await alpaca.history_text(client, "SHIB/USD", "1mo", TODAY)
+        self.assertIn("SHIB/USD 1mo (1Day bars): $0.00001 → $0.00002 (+100.00%)", text)
+        self.assertEqual(api.requests[0].url.params["start"], "2026-10-13")  # exactly 30 days
+
+    async def test_coin_bars_follow_pages(self):
+        pages = iter([{"bars": {"BTC/USD": [{"t": "2026-11-11T00:00:00Z", "c": 1.0}]}, "next_page_token": "x"},
+                      {"bars": {"BTC/USD": [{"t": "2026-11-12T00:00:00Z", "c": 2.0}]}, "next_page_token": None}])
+        api = _Api({})
+        transport = httpx.MockTransport(lambda r: (api.requests.append(r), httpx.Response(200, json=next(pages)))[1])
+        client = AlpacaClient("key", "secret", transport=transport, monotonic=lambda: 0.0)
+        self.assertEqual(len(await client.crypto_bars("BTC/USD", "1Day", TODAY)), 2)
+        self.assertEqual(api.requests[1].url.params["page_token"], "x")
+
+    async def test_news(self):
+        client, api = _client({"/v1beta1/news": {"news": [{
+            "headline": "Apple does a thing", "summary": "It did.", "created_at": "2026-11-12T15:00:00Z",
+            "source": "benzinga", "symbols": ["AAPL"], "url": "https://example.com/a"}]}}, [0.0])
+        text = await alpaca.news_text(client, ["aapl"])
+        self.assertEqual(text, "Latest news about AAPL, newest first:\n- 2026-11-12 10:00 ET · benzinga · Apple does a "
+                               "thing [AAPL]: It did. <https://example.com/a>")
+        self.assertEqual(api.requests[0].url.params["symbols"], "AAPL")
+        self.assertTrue((await alpaca.news_text(client, [])).startswith("Latest market news"))
+        self.assertIn("doesn't cover coins", await alpaca.news_text(client, ["BTC/USD"]))
+
+    async def test_movers_and_most_active(self):
+        client, api = _client({
+            "/v1beta1/screener/crypto/movers": {
+                "gainers": [{"symbol": "UNI/BTC", "price": 0.0001, "percent_change": 9.0, "change": 0.00001},
+                            {"symbol": "SKY/USD", "price": 0.042206, "percent_change": 5.37, "change": 0.002}],
+                "losers": [{"symbol": "ETH/USD", "price": 1400.5, "percent_change": -4.2, "change": -60}],
+                "last_updated": "2026-11-12T15:00:00Z"},
+            "/v1beta1/screener/stocks/most-actives": {
+                "most_actives": [{"symbol": "NVDA", "volume": 346545528, "trade_count": 4351027}],
+                "last_updated": "2026-11-12T15:00:00Z"},
+        }, [0.0])
+        text = await alpaca.movers_text(client, "crypto")
+        self.assertIn("Gainers: SKY/USD $0.042206 (+5.37%)\n", text)
+        self.assertIn("Losers: ETH/USD $1,400.50 (-4.20%)", text)
+        self.assertEqual(await alpaca.most_active_text(client),
+                         "Most traded stocks by share volume today, as of 2026-11-12 10:00 ET: NVDA 346.5M shares "
+                         "(4.4M trades)")
+        self.assertEqual(api.requests[1].url.params["by"], "volume")
+
+    async def test_splits(self):
+        client, api = _client({"/v1/corporate-actions": {"corporate_actions": {
+            "forward_splits": [{"id": "f1", "symbol": "AAPL", "old_rate": 1, "new_rate": 4, "ex_date": "2026-11-13"}],
+            "reverse_splits": [{"id": "r1", "symbol": "ZZZ", "old_rate": 50, "new_rate": 1, "new_symbol": "ZZY",
+                                "ex_date": "2026-11-14"}],
+        }}}, [0.0])
+        found = await client.splits(["AAPL", "ZZZ"], date(2026, 11, 1), TODAY)
+        self.assertEqual([(s.symbol, s.new_symbol, s.ratio, s.ex_date) for s in found],
+                         [("AAPL", "AAPL", Decimal(4), date(2026, 11, 13)),
+                          ("ZZZ", "ZZY", Decimal("0.02"), date(2026, 11, 14))])
+        self.assertEqual(api.requests[0].url.params["types"], "forward_split,reverse_split")
+        self.assertEqual(await client.splits([], date(2026, 11, 1), TODAY), [])

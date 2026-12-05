@@ -17,7 +17,9 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tup
 import discord
 
 from src.services.alpaca_service import PERIODS as PRICE_PERIODS
-from src.services.alpaca_service import AlpacaError, chain_text, history_text, quote_text
+from src.services.alpaca_service import (
+    AlpacaError, chain_text, history_text, most_active_text, movers_text, news_text, quote_text,
+)
 from src.services.discord_history import (
     AUTHOR_TYPES, EMBED_TYPES, HAS_FILTERS, MAX_FILTER_VALUES, MAX_READ_MESSAGES, MAX_SLOP, SORTS, SearchFilters,
     read_around, readable_channels, search_messages,
@@ -527,27 +529,35 @@ PREDICTION_MARKETS_TOOL = {
 MARKET_DATA_TOOL = {
     "name": "market_data",
     "description": (
-        "Look up real US stock, ETF and option prices from Alpaca. Use it whenever someone asks what a stock or "
-        "option is trading at, how it has moved, or what options exist on a stock, and before a paper trade when "
-        "you need a price or an option's exact symbol. `quote` gives the current price, change on the day, "
-        "bid/ask and day range for up to 20 stock tickers or option symbols. `history` gives one stock's closes "
-        "over a period with its change, high and low. `option_chain` lists one stock's option contracts for one "
+        "Look up real US stock, ETF, option and crypto prices and market news from Alpaca. Use it whenever "
+        "someone asks what a stock, option or coin is trading at, how it has moved, what options exist on a "
+        "stock, what's moving the market or the news on a stock, and before a paper trade when you need a price "
+        "or an option's exact symbol. `quote` gives the current price, change on the day, bid/ask and day range "
+        "for up to 20 stock tickers, option symbols or coins. `history` gives one stock's or coin's closes over "
+        "a period with its change, high and low. `option_chain` lists one stock's option contracts for one "
         "expiration (the nearest when none is given) with each contract's symbol, bid, ask, last, implied "
-        "volatility and delta; by default the strikes within 8% of the stock's price. Stock quotes are IEX's "
+        "volatility and delta; by default the strikes within 8% of the stock's price. `news` gives the 10 latest "
+        "headlines with summaries and links, about the stocks given or the market in general when none are "
+        "(not coins: search the web for crypto news). "
+        "`movers` gives the day's 10 biggest gainers and losers among all US stocks, or coins when market is "
+        "crypto. `most_active` gives the 10 stocks traded most today by share volume. Stock quotes are IEX's "
         "(real time, one exchange); option quotes are 15 minutes delayed and per share, so a contract costs 100 "
-        "times the price. Answers are cached for a minute. No crypto, indexes or non-US stocks."
+        "times the price; coins are priced in US dollars and trade around the clock. Answers are cached for a "
+        "minute. No indexes or non-US stocks."
     ),
     "strict": True,
     "input_schema": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["quote", "history", "option_chain"]},
+            "action": {"type": "string", "enum": ["quote", "history", "option_chain", "news", "movers", "most_active"]},
             "symbols": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Stock tickers like 'AAPL' or 'BRK.B', or option symbols like 'AAPL261120C00230000' (root, "
-                    "YYMMDD, C or P, strike x 1000 in 8 digits). history and option_chain use the first, a stock."
+                    "Stock tickers like 'AAPL' or 'BRK.B', option symbols like 'AAPL261120C00230000' (root, "
+                    "YYMMDD, C or P, strike x 1000 in 8 digits), or coins as US-dollar pairs like 'BTC/USD'. "
+                    "history uses the first, a stock or coin; option_chain the first, a stock. Empty for movers "
+                    "and most_active, and for news about the market in general."
                 ),
             },
             "period": {
@@ -569,8 +579,14 @@ MARKET_DATA_TOOL = {
             },
             "strike_min": {"type": "number", "description": "For option_chain: lowest strike, or 0 for the default."},
             "strike_max": {"type": "number", "description": "For option_chain: highest strike, or 0 for the default."},
+            "market": {
+                "type": "string",
+                "enum": ["stocks", "crypto"],
+                "description": "For movers: stocks or coins. Ignored otherwise.",
+            },
         },
-        "required": ["action", "symbols", "period", "option_type", "expiration", "strike_min", "strike_max"],
+        "required": ["action", "symbols", "period", "option_type", "expiration", "strike_min", "strike_max",
+                     "market"],
         "additionalProperties": False,
     },
 }
@@ -578,25 +594,29 @@ MARKET_DATA_TOOL = {
 PAPER_TRADE_TOOL = {
     "name": "paper_trade",
     "description": (
-        "Trade in the channel's paper-trading game: play money on an Alpaca paper account, real market prices. "
-        f"Up to {MAX_PLAYERS} people get ${ALLOWANCE:,.0f} each, and someone joins the first time they ask for a "
-        "trade. Use it when the person asking tells you to buy or sell a stock or option for them, or to cancel "
-        "their order. It always trades for the person who sent the message: nobody can trade for someone else, "
-        "so refuse that in words. Do what they asked, not what you'd pick; if they leave the choice to you, say "
-        "what you chose. `buy` takes a quantity (shares, fractions allowed at market, or whole option contracts) "
-        "or, for a stock at market, a dollar amount. `sell` takes a quantity, or 0 to sell the whole position. "
-        "The game is long-only: no short selling and no writing options, only selling what the player holds. "
-        "Orders are market, or limit when limit_price is set, and all are day orders. A market order during "
-        "market hours (9:30am-4pm Eastern) usually fills at once and the answer gives the fill price; otherwise "
-        "the answer says it's open, and the player can ask for their portfolio to see what became of it. Stocks "
-        "trade 24/5 (Sunday 8pm to Friday 8pm Eastern: pre-market, regular, after-hours and overnight), but "
-        "outside regular hours only limit orders: a stock limit order can fill in any session until 8pm Eastern, "
-        "while a market order or any option order placed outside regular hours waits for the next open, so "
-        "suggest a limit price to someone who wants to trade a stock now. A buy sets cash aside until it fills (a market buy: the "
-        "price plus a buffer). An option is one contract of 100 shares, named by its exact symbol from "
-        "market_data's option_chain; options are never exercised, and one still held is sold automatically "
-        "about 30 minutes before the close on its expiration day. `cancel` cancels the player's open order by "
-        "its number. Report the result as the tool gives it; don't claim a fill it didn't report."
+        "Trade in the channel's paper-trading game: play money on an Alpaca paper account, real market prices "
+        f"for stocks, options and crypto. Up to {MAX_PLAYERS} people get ${ALLOWANCE:,.0f} each, and someone "
+        "joins the first time they ask for a trade. Use it when the person asking tells you to buy or sell a "
+        "stock, option or coin for them, or to cancel their order. It always trades for the person who sent the "
+        "message: nobody can trade for someone else, so refuse that in words. Do what they asked, not what you'd "
+        "pick; if they leave the choice to you, say what you chose. `buy` takes a quantity (shares, fractions "
+        "allowed at market; whole option contracts; or coins, fractions allowed) or, for a stock or coin at "
+        "market, a dollar amount. Coins are US-dollar pairs like BTC/USD. `sell` takes a quantity, or 0 to sell "
+        "the whole position. The game is long-only: no short selling and no writing options, only selling what "
+        "the player holds. Orders are market, or limit when limit_price is set. Stock and option orders are day "
+        "orders. A market order during market hours (9:30am-4pm Eastern) usually fills at once and the answer "
+        "gives the fill price; otherwise the answer says it's open, and the player can ask for their portfolio "
+        "to see what became of it. Stocks trade 24/5 (Sunday 8pm to Friday 8pm Eastern: pre-market, regular, "
+        "after-hours and overnight), but outside regular hours only limit orders: a stock limit order can fill "
+        "in any session until 8pm Eastern, while a market order or any option order placed outside regular "
+        "hours waits for the next open, so suggest a limit price to someone who wants to trade a stock now. "
+        "Coins trade around the clock, at market or limit, and their orders stay good until filled or "
+        "cancelled. A buy sets cash aside until it fills (a market buy: the price plus a buffer). An option is "
+        "one contract of 100 shares, named by its exact symbol from market_data's option_chain; options are "
+        "never exercised, and one still held is sold automatically about 30 minutes before the close on its "
+        "expiration day. Stock splits are applied to players' shares automatically. `cancel` cancels the "
+        "player's open order by its number. Report the result as the tool gives it; don't claim a fill it "
+        "didn't report."
     ),
     "strict": True,
     "input_schema": {
@@ -605,19 +625,19 @@ PAPER_TRADE_TOOL = {
             "action": {"type": "string", "enum": ["buy", "sell", "cancel"]},
             "symbol": {
                 "type": "string",
-                "description": "The stock ticker or exact option symbol. Empty for cancel.",
+                "description": "The stock ticker, exact option symbol, or coin pair like BTC/USD. Empty for cancel.",
             },
             "quantity": {
                 "type": "number",
-                "description": "Shares or contracts. 0 when buying by dollars, or to sell the whole position.",
+                "description": "Shares, contracts or coins. 0 when buying by dollars, or to sell the whole position.",
             },
             "dollars": {
                 "type": "number",
-                "description": "Dollars of a stock to buy at market, instead of a quantity. 0 otherwise.",
+                "description": "Dollars of a stock or coin to buy at market, instead of a quantity. 0 otherwise.",
             },
             "limit_price": {
                 "type": "number",
-                "description": "The limit price per share for a limit order, or 0 for a market order.",
+                "description": "The limit price per share or coin for a limit order, or 0 for a market order.",
             },
             "order_number": {"type": "integer", "description": "For cancel: the order's number. 0 otherwise."},
         },
@@ -1568,11 +1588,17 @@ def build_mention_tools(
         assert alpaca is not None  # only offered when set
         action = str(args.get("action") or "quote")
         symbols = [str(s) for s in _as_list(args.get("symbols")) if str(s).strip()]
-        if not symbols:
+        if not symbols and action not in ("news", "movers", "most_active"):
             return text_result("Give at least one symbol.", is_error=True)
         logger.info("[market_data tool] Channel %s %s %s", channel_id, action, symbols[:20])
         try:
-            if action == "history":
+            if action == "news":
+                text = await news_text(alpaca, symbols)
+            elif action == "movers":
+                text = await movers_text(alpaca, "crypto" if args.get("market") == "crypto" else "stocks")
+            elif action == "most_active":
+                text = await most_active_text(alpaca)
+            elif action == "history":
                 period = str(args.get("period") or "")
                 text = await history_text(alpaca, symbols[0], period if period in PRICE_PERIODS else "1mo", date.today())
             elif action == "option_chain":
@@ -1588,6 +1614,8 @@ def build_mention_tools(
             return text_result("Give the expiration as YYYY-MM-DD and the strikes as numbers.", is_error=True)
         except AlpacaError as e:
             return text_result(str(e), is_error=True)
+        if not text and action in ("news", "movers", "most_active"):
+            return text_result("Alpaca had nothing for that just now.", is_error=True)
         if not text:
             return text_result(
                 f"Alpaca has nothing for {symbols[0]} there. Check the ticker; for options, try another expiration "

@@ -1,7 +1,7 @@
 """Tests for the paper-trading game: its ledger, its rules and its tools."""
 
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -12,13 +12,14 @@ import fakeredis
 import discord.ext.commands  # noqa: F401
 
 from src.bot.commands.market import MarketCommands
-from src.services.alpaca_service import AlpacaError
+from src.services.alpaca_service import AlpacaError, Split
 from src.services.chat_tools import build_mention_tools
 from src.services.paper_trading_service import PaperStore, PaperTradeError, PaperTradingService
 
 # Thu 2026-11-12 11:00 ET
 NOW = datetime(2026, 11, 12, 16, 0, tzinfo=timezone.utc)
 CALL = "AAPL261120C00200000"
+BTC = "BTC/USD"
 ALICE, BOB = 111111, 222222
 
 
@@ -26,7 +27,11 @@ class FakeAlpaca:
     """A paper account that fills market orders at the current price as soon as they're placed."""
 
     def __init__(self) -> None:
-        self.marks: Dict[str, Decimal] = {"AAPL": Decimal("200"), CALL: Decimal("3")}
+        self.marks: Dict[str, Decimal] = {"AAPL": Decimal("200"), CALL: Decimal("3"), BTC: Decimal("50000")}
+        self.split_list: List[Split] = []
+        self.split_lookups: List[tuple] = []
+        # Coins Alpaca kept as its fee, by symbol.
+        self.fees: Dict[str, Decimal] = {}
         self.is_open = True
         self.next_close = "2026-11-12T16:00:00-05:00"
         self.orders: Dict[str, Dict[str, Any]] = {}
@@ -39,13 +44,17 @@ class FakeAlpaca:
     async def clock(self) -> Dict[str, Any]:
         return {"is_open": self.is_open, "next_open": "2026-11-13T09:30:00-05:00", "next_close": self.next_close}
 
+    async def splits(self, symbols: List[str], start: date, end: date) -> List[Split]:
+        self.split_lookups.append((tuple(symbols), start, end))
+        return [s for s in self.split_list if s.symbol in symbols]
+
     async def submit_order(self, order: Dict[str, Any]) -> Dict[str, Any]:
         if self.refuse:
             raise AlpacaError(self.refuse)
         placed = {**order, "id": f"alpaca-{len(self.orders) + 1}", "status": "accepted", "filled_qty": "0",
                   "filled_avg_price": None}
         self.orders[placed["id"]] = placed
-        if self.is_open and order["type"] == "market":
+        if (self.is_open or "/" in order["symbol"]) and order["type"] == "market":
             self.fill(placed["id"])
         return dict(placed)
 
@@ -68,7 +77,10 @@ class FakeAlpaca:
         for order in self.orders.values():
             sign = 1 if order["side"] == "buy" else -1
             held[order["symbol"]] = held.get(order["symbol"], Decimal(0)) + sign * Decimal(order["filled_qty"])
-        return [{"symbol": s, "qty": str(q)} for s, q in held.items() if q]
+        for symbol, fee in self.fees.items():
+            held[symbol] -= fee
+        # Positions spell a coin without its slash.
+        return [{"symbol": s.replace("/", ""), "qty": str(q)} for s, q in held.items() if q]
 
     async def close_everything(self) -> None:
         self.closed_everything = True
@@ -251,6 +263,71 @@ class TestOptions(GameCase):
         self.assertEqual(await self.store.positions(ALICE), {})
         self.assertEqual(await self.cash(ALICE), Decimal("99400.00"))
         self.assertIn("2 contracts expired unsold, written off at $0", await self.game.portfolio(ALICE))
+
+
+class TestCrypto(GameCase):
+    async def test_coins_trade_around_the_clock_good_till_cancelled(self):
+        self.alpaca.is_open = False
+        text = await self.game.trade(ALICE, "buy", "btc-usd", dollars=1000)
+        order = self.alpaca.orders["alpaca-1"]
+        self.assertEqual((order["symbol"], order["time_in_force"], order["notional"]), (BTC, "gtc", "1000.00"))
+        self.assertNotIn("extended_hours", order)
+        self.assertIn("filled 0.02 BTC at $50,000.00 = $1,000.00", text)
+        text = await self.game.trade(ALICE, "sell", BTC, quantity=0.01, limit_price=60000)
+        self.assertIn("Coins trade around the clock, and the order stays good until it fills or is cancelled", text)
+        self.assertEqual(self.alpaca.orders["alpaca-2"]["time_in_force"], "gtc")
+        self.assertIn("The ledger matches", await self.game.leaderboard())
+
+    async def test_small_coin_prices_keep_their_digits(self):
+        self.alpaca.marks["SHIB/USD"] = Decimal("0.00001234")
+        await self.game.trade(ALICE, "buy", "SHIB/USD", quantity=1000000)
+        self.assertIn("now $0.00001234", await self.game.portfolio(ALICE))
+
+    async def test_fees_taken_in_coins_scale_holdings_down(self):
+        await self.game.trade(ALICE, "buy", BTC, quantity=0.3)
+        await self.game.trade(BOB, "buy", BTC, quantity=0.1)
+        self.alpaca.fees[BTC] = Decimal("0.001")  # 0.25% of 0.4
+        await self.game.tick()
+        alice = Decimal((await self.store.positions(ALICE))[BTC]["qty"])
+        bob = Decimal((await self.store.positions(BOB))[BTC]["qty"])
+        self.assertEqual((alice, bob), (Decimal("0.29925"), Decimal("0.09975")))
+        self.assertIn("The ledger matches", await self.game.leaderboard())
+
+    async def test_a_big_gap_is_left_alone(self):
+        await self.game.trade(ALICE, "buy", BTC, quantity=0.3)
+        self.alpaca.fees[BTC] = Decimal("0.1")
+        await self.game.tick()
+        self.assertEqual(Decimal((await self.store.positions(ALICE))[BTC]["qty"]), Decimal("0.3"))
+        self.assertIn("doesn't match the Alpaca account for: BTC/USD", await self.game.leaderboard())
+
+
+class TestSplits(GameCase):
+    async def test_a_split_multiplies_shares_and_keeps_the_cost(self):
+        await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
+        self.alpaca.split_list = [Split("s1", "AAPL", "AAPL", Decimal(4), date(2026, 11, 13))]
+        await self.game.tick()  # not its ex-date yet
+        self.assertEqual((await self.store.positions(ALICE))["AAPL"]["qty"], "10")
+        # 8pm Eastern the evening before: the overnight session of the ex-date begins.
+        self.now[0] = datetime(2026, 11, 13, 1, 0, tzinfo=timezone.utc)
+        await self.game.tick()
+        await self.game.tick()  # applied once
+        self.assertEqual(await self.store.positions(ALICE), {"AAPL": {"qty": "40.000000000", "cost": "2000.00"}})
+        self.assertIn("AAPL split 4-for-1 on 2026-11-13: 10 shares became 40 shares",
+                      await self.game.portfolio(ALICE))
+
+    async def test_a_reverse_split_with_a_new_ticker(self):
+        await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
+        self.alpaca.split_list = [Split("s2", "AAPL", "APPL", Decimal("0.1"), date(2026, 11, 13))]
+        self.now[0] = datetime(2026, 11, 13, 15, 0, tzinfo=timezone.utc)
+        await self.game.tick()
+        self.assertEqual(await self.store.positions(ALICE), {"APPL": {"qty": "1.000000000", "cost": "2000.00"}})
+        self.assertIn("AAPL reverse split 1-for-10, now APPL", await self.game.portfolio(ALICE))
+
+    async def test_splits_from_before_the_game_watched_are_ignored(self):
+        await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
+        self.alpaca.split_list = [Split("s3", "AAPL", "AAPL", Decimal(2), date(2026, 11, 12))]
+        await self.game.tick()
+        self.assertEqual((await self.store.positions(ALICE))["AAPL"]["qty"], "10")
 
 
 class TestReading(GameCase):
