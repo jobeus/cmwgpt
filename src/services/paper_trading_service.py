@@ -8,8 +8,11 @@ and their cash and holdings change only by what Alpaca reports as filled, at the
 
 The game is long-only: buying, and selling what you hold. A buy sets cash aside until it fills or ends (a
 market buy sets aside the current price plus a buffer), and a sell sets the shares aside, so a player can't
-spend the same money or sell the same shares twice. All orders are day orders; one placed while the market
-is closed waits for the next open.
+spend the same money or sell the same shares twice. All orders are day orders. A limit order on a stock is
+sent with ``extended_hours``, so it can fill in Alpaca's 24/5 sessions: pre-market (4am), regular hours,
+after-hours and overnight (8pm-4am Eastern, Sunday to Friday), until it expires at 8pm Eastern. Market
+orders and option orders only trade in regular hours; one placed while the market is closed waits for the
+next open.
 
 Options are never exercised. Shortly before the close on its expiration day an option still held is sold at
 market, and one that got past that is written off at $0.
@@ -384,6 +387,8 @@ class PaperTradingService:
             if quantity > free_shares:
                 raise PaperTradeError(f"The player only has {_units(symbol, free_shares)} of {symbol} free to sell.")
 
+        # Alpaca trades stocks 24/5, but outside regular hours only limit orders, and never options.
+        extended = bool(limit) and contract is None
         number = await self._store.next_order_no()
         request: Dict[str, Any] = {
             "symbol": symbol, "side": side, "type": "limit" if limit else "market", "time_in_force": "day",
@@ -395,6 +400,8 @@ class PaperTradingService:
             request["qty"] = _qty(quantity)
         if limit:
             request["limit_price"] = str(limit)
+        if extended:
+            request["extended_hours"] = True
         placed = await self.client.submit_order(request)
         order: Order = {
             "no": number, "alpaca_id": placed["id"], "user_id": user_id, "symbol": symbol, "side": side,
@@ -407,11 +414,19 @@ class PaperTradingService:
         lines = [("The player just joined the game with " + money(ALLOWANCE) + ". ") if joined else ""]
         lines[0] += _describe_order(order)
         if order["status"] not in FINAL_STATUSES:
-            clock = await self.client.clock()
-            lines.append(
-                "It's still open" + ("" if clock.get("is_open") else ": the market is closed, so it waits for the "
-                                     f"next open ({clock.get('next_open') or 'time unknown'})")
-                + f". It's a day order. Cancel it with order number {order['no']}; its status shows in the portfolio.")
+            if extended:
+                lines.append(
+                    "It's still open. It's a limit order on a stock, so it can fill in any session, 24 hours a day "
+                    "Sunday 8pm to Friday 8pm Eastern (pre-market, regular, after-hours and overnight), and "
+                    "expires unfilled at 8pm Eastern.")
+            else:
+                clock = await self.client.clock()
+                lines.append(
+                    "It's still open" + ("" if clock.get("is_open") else ": the market is closed, so it waits for "
+                                         f"the next open ({clock.get('next_open') or 'time unknown'})")
+                    + ". It's a day order" + ("" if contract or clock.get("is_open") else
+                                              " (a limit order on a stock could trade in extended hours now)") + ".")
+            lines.append(f"Cancel it with order number {order['no']}; its status shows in the portfolio.")
         cash = _d((await self._store.players())[user_id]["cash"])
         lines.append(f"Cash now {money(cash)}.")
         return "\n".join(lines)

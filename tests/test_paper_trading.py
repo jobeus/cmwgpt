@@ -123,7 +123,8 @@ class TestTrading(GameCase):
 
     async def test_a_limit_order_fills_later_at_alpacas_price(self):
         text = await self.game.trade(ALICE, "buy", "AAPL", quantity=10, limit_price=190)
-        self.assertIn("It's still open. It's a day order.", text)
+        self.assertIn("can fill in any session, 24 hours a day", text)
+        self.assertTrue(self.alpaca.orders["alpaca-1"]["extended_hours"])
         self.alpaca.fill("alpaca-1", Decimal("189.50"))
         report = await self.game.portfolio(ALICE)
         self.assertIn("#1 buy 10 shares AAPL (limit $190.00): filled 10 shares at $189.50 = $1,895.00", report)
@@ -146,6 +147,18 @@ class TestTrading(GameCase):
         text = await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
         self.assertIn("the market is closed, so it waits for the next open (2026-11-13T09:30:00-05:00)", text)
         self.assertEqual(await self.cash(ALICE), Decimal("100000"))
+
+    async def test_only_stock_limit_orders_trade_outside_regular_hours(self):
+        self.alpaca.is_open = False
+        text = await self.game.trade(ALICE, "buy", "AAPL", quantity=1)
+        self.assertNotIn("extended_hours", self.alpaca.orders["alpaca-1"])
+        self.assertIn("a limit order on a stock could trade in extended hours now", text)
+        await self.game.trade(ALICE, "buy", CALL, quantity=1, limit_price=3)
+        self.assertNotIn("extended_hours", self.alpaca.orders["alpaca-2"])
+        text = await self.game.trade(ALICE, "buy", "AAPL", quantity=1, limit_price=199)
+        self.assertEqual(self.alpaca.orders["alpaca-3"]["time_in_force"], "day")
+        self.assertTrue(self.alpaca.orders["alpaca-3"]["extended_hours"])
+        self.assertNotIn("waits for the next open", text)
 
     async def test_selling_only_what_you_hold(self):
         await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
