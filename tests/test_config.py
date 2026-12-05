@@ -28,7 +28,13 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(config_module.get_user_status_lines(4), {})
         with patch("builtins.open", side_effect=FileNotFoundError):
             self.assertEqual(config_module.get_user_status_lines(1), {})
-            self.assertEqual(config_module.get_owner_note(1), "")
+            self.assertEqual(config_module.get_owner_notes(), {})
+
+    def test_owner_notes_keep_text_entries_in_a_fixed_order(self):
+        data = '{"20": "  second  ", "10": "first", "30": "", "40": ["not text"]}'
+        with patch("builtins.open", mock_open(read_data=data)):
+            notes = config_module.get_owner_notes()
+        self.assertEqual(list(notes.items()), [("10", "first"), ("20", "second")])
 
     def test_load_config_uses_explicit_mapping(self):
         config = load_config(

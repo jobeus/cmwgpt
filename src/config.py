@@ -200,14 +200,18 @@ def _read_private_json(path: str) -> Dict[str, Any]:
     return data
 
 
-def get_owner_note(user_id: int, notes_path: str = "owner_notes.json") -> str:
-    """The owner's private note for mentions from ``user_id``, or "" when there is none.
+def get_owner_notes(notes_path: str = "owner_notes.json") -> Dict[str, str]:
+    """The owner's private notes about people, as ``{discord user id: note}`` in a fixed order.
 
     ``owner_notes.json`` sits beside ``system_prompt.txt`` (untracked, like it) and maps a
-    Discord user ID to text.
+    Discord user ID to text. Entries that aren't text, or are empty, are left out.
     """
-    note = _read_private_json(notes_path).get(str(user_id))
-    return note.strip() if isinstance(note, str) else ""
+    notes = _read_private_json(notes_path)
+    return {
+        str(user_id): note.strip()
+        for user_id, note in sorted(notes.items(), key=lambda item: str(item[0]))
+        if isinstance(note, str) and note.strip()
+    }
 
 
 # Longest private status line kept; a longer one is cut.

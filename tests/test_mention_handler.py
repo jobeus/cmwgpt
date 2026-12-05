@@ -723,7 +723,7 @@ class TestMentionHandler(unittest.IsolatedAsyncioTestCase):
         self.assertIn("(UTC-0700)", now_blocks[0])
         self.assertIn("<t:UNIX:STYLE>", system_prompt)
 
-    async def test_owner_note_rides_on_mentions_from_that_person_only(self):
+    async def test_owner_notes_are_in_the_system_prompt_and_never_on_the_mention(self):
         handler, _, _, _, _ = self.make_handler()
         channel = MagicMock()
         channel.id = 48
@@ -736,17 +736,18 @@ class TestMentionHandler(unittest.IsolatedAsyncioTestCase):
             yield mention
 
         channel.history = history
-        notes = {mention.author.id: "be short with him"}
-        with patch("src.bot.handlers.mention.get_owner_note", side_effect=lambda uid: notes.get(uid, "")):
+        # A note about someone else: the section is the same whoever sent the mention.
+        notes = {"4242": "be short with him"}
+        with patch("src.bot.handlers.mention.get_owner_notes", side_effect=lambda: dict(notes)):
             context, system_prompt = await handler._prepare_mention_context(mention, SimpleNamespace(id=999))
-            last = context[-1]["content"][-1]["text"]
-            self.assertTrue(last.startswith("<owner_note>"))
-            self.assertIn("be short with him", last)
-            self.assertNotIn("be short with him", system_prompt)
+            self.assertIn("## How you are with particular people", system_prompt)
+            self.assertIn("<@4242>:\nbe short with him", system_prompt)
+            self.assertFalse(any("be short with him" in p.get("text", "") for p in context[-1]["content"]))
+            self.assertFalse(any("owner" in p.get("text", "") for p in context[-1]["content"]))
 
             notes.clear()
-            context, _ = await handler._prepare_mention_context(mention, SimpleNamespace(id=999))
-            self.assertFalse(any("<owner_note>" in p.get("text", "") for p in context[-1]["content"]))
+            _, system_prompt = await handler._prepare_mention_context(mention, SimpleNamespace(id=999))
+            self.assertNotIn("How you are with particular people", system_prompt)
 
     async def test_saved_time_zones_ride_on_the_mention(self):
         handler, _, _, _, _ = self.make_handler()
