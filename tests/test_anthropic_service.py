@@ -1122,6 +1122,21 @@ class TestCodeExecution(unittest.IsolatedAsyncioTestCase):
         second_call = client.beta.messages.create.call_args_list[1].kwargs
         self.assertEqual(second_call["container"], "container_1")
 
+    async def test_python_code_files_are_attached_too(self):
+        # code_execution_20260521 returns Python runs as code_execution_* blocks, not bash_*.
+        output = SimpleNamespace(type="code_execution_output", file_id="file_1")
+        result = SimpleNamespace(type="code_execution_tool_result", content=SimpleNamespace(
+            type="code_execution_result", content=[output], stdout="", stderr="", return_code=0))
+        service, client = self.make_service(_response("Here's the chart.", content=[
+            SimpleNamespace(type="server_tool_use", id="srvtoolu_1", name="code_execution", input={}),
+            result, SimpleNamespace(type="text", text="Here's the chart.")]))
+
+        reply, _ = await service.get_chat_completion(
+            model="sonnet", messages=USER, tools=[self.tool()])
+
+        self.assertEqual([f.filename for f in reply["files"]], ["chart.png"])
+        client.files.download.assert_awaited_once_with("file_1")
+
     def test_code_blocks_report_running_code(self):
         block = SimpleNamespace(type="server_tool_use", name="bash_code_execution")
         self.assertEqual(_block_status(block, {}), CODE_STATUS)

@@ -56,6 +56,18 @@ class TestNoteStat(unittest.TestCase):
         self.assertEqual(ledger.stats["served_by"], ["claude-sonnet-5-5", "claude-sonnet-5-5"])
 
 
+    def test_server_side_tools_count_as_tools(self):
+        response = SimpleNamespace(model="claude-opus-5-5", usage=None, content=[
+            SimpleNamespace(type="mcp_tool_use", name="search_logs", server_name="neon"),
+            SimpleNamespace(type="server_tool_use", name="code_execution"),
+            SimpleNamespace(type="tool_use", name="market_data"),  # counted by run_tool_call instead
+            SimpleNamespace(type="text", text="done"),
+        ])
+        with cost_scope() as ledger:
+            _note_usage(response)
+        self.assertEqual(ledger.stats["tools"], ["search_logs", "code_execution"])
+
+
 class TestMentionRecord(unittest.TestCase):
     def test_keeps_the_whole_text_and_the_usage(self):
         text = "<@999> " + "long question " * 200

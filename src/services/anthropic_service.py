@@ -388,17 +388,27 @@ def _block_status(block: Any, tool_statuses: Dict[str, str]) -> Optional[str]:
     return None
 
 
+# Code execution's result blocks, as (tool result, result, output file). Python runs come back as
+# ``code_execution_*`` and bash runs as ``bash_code_execution_*``; both can save files.
+_CODE_RESULT_TYPES = {
+    "code_execution_tool_result": ("code_execution_result", "code_execution_output"),
+    "bash_code_execution_tool_result": ("bash_code_execution_result", "bash_code_execution_output"),
+}
+
+
 def _code_file_ids(response: Any) -> List[str]:
     """IDs of the files code execution saved in ``response``."""
     ids = []
     for block in getattr(response, "content", None) or ():
-        if getattr(block, "type", None) != "bash_code_execution_tool_result":
+        types = _CODE_RESULT_TYPES.get(getattr(block, "type", None) or "")
+        if types is None:
             continue
+        result_type, output_type = types
         result = getattr(block, "content", None)
-        if getattr(result, "type", None) != "bash_code_execution_result":
+        if getattr(result, "type", None) != result_type:
             continue
         for output in getattr(result, "content", None) or ():
-            if getattr(output, "type", None) == "bash_code_execution_output":
+            if getattr(output, "type", None) == output_type and getattr(output, "file_id", None):
                 ids.append(output.file_id)
     return ids
 
@@ -441,11 +451,16 @@ def _usage_cost(usage: Any, model: DirectModel) -> float:
 
 
 def _note_usage(response: Any) -> None:
-    """Add one response's tokens and web searches to the open cost scope's stats."""
+    """Add one response's tokens, web searches and server-side tools to the open cost scope's stats."""
     usage = getattr(response, "usage", None)
     note_stat("requests", 1)
     if getattr(response, "model", None):
         note_stat("served_by", response.model)
+    # Tools Anthropic runs (code execution, web search, the neon logs MCP) never pass through
+    # run_tool_call, so they'd be missing from the mention's ``tools`` without this.
+    for block in getattr(response, "content", None) or ():
+        if getattr(block, "type", None) in ("server_tool_use", "mcp_tool_use") and getattr(block, "name", None):
+            note_stat("tools", block.name)
     if usage is None:
         return
     for name in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
