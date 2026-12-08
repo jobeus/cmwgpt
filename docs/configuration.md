@@ -23,7 +23,7 @@ These are loaded by `src/config.py`, except where a row names another file.
 | `GEMINI_TIMEOUT_SECONDS` | `120` | No | Client-side request timeout for Gemini calls (read in `src/services/gemini_service.py`) |
 | `DEFAULT_MODEL` | `sonnet` | No | Fallback text model (one of the `/model` choices) |
 | `MEMORY_MODEL` | `sonnet` | No | Model the nightly user-memory job uses; the job is off when this model's API key is missing |
-| `DEFAULT_IMAGE_MODEL` | `gemini-nano-banana-2.1` | No | Image model for `/draw`, `/edit` and the draw tools when a channel hasn't set one with `/imagemodel` |
+| `DEFAULT_IMAGE_MODEL` | `gemini-nano-banana-3` | No | Image model for `/draw`, `/edit` and the draw tools when a channel hasn't set one with `/imagemodel` |
 | `REPLY_TO_MENTIONS` | `true` | No | Enable mention replies |
 | `INCLUDE_NUM_CHATLINES` | `10` | No | Recent-history lines included in context |
 | `DISCORD_GUILD_ID` | empty | No | Guild-scoped sync/behavior |

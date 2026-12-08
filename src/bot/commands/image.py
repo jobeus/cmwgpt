@@ -37,25 +37,26 @@ MODEL_CHOICES = [Choice(name=m.name, value=m.id) for m in IMAGE_MODELS.values()]
 ASPECT_RATIO_CHOICES = [
     Choice(name=name, value=name.split()[0]) for name in (
         "16:9 landscape (/draw default)", "9:16 portrait", "1:1 square", "4:3", "3:4", "3:2", "2:3",
-        "5:4", "4:5", "21:9 ultrawide", "4:1 banner (banana-2.1)", "1:4 tall (banana-2.1)",
-        "8:1 strip (banana-2.1)", "1:8 tall strip (banana-2.1)",
+        "5:4", "4:5", "21:9 ultrawide", "4:1 banner (banana-3, 2.1)", "1:4 tall (banana-3, 2.1)",
+        "8:1 strip (banana-3, 2.1)", "1:8 tall strip (banana-3, 2.1)",
     )
 ]
-SIZE_CHOICES = [Choice(name=f"{s} (banana-2.1, banana-pro)" if s != "1K" else "1K (default)", value=s)
+SIZE_CHOICES = [Choice(name={"1K": "1K (default)", "8K": "8K (banana-3)"}.get(s, f"{s} (banana-3, 2.1, pro)"),
+                       value=s)
                 for s in IMAGE_SIZES]
 THINKING_CHOICES = [
-    Choice(name=f"{level} (banana-2.1)" if level == "medium" else f"{level} (banana-2.1, banana-2-lite)", value=level)
+    Choice(name=f"{level} (banana-3, 2.1)" if level == "medium" else f"{level} (banana-3, 2.1, 2-lite)", value=level)
     for level in THINKING_LEVELS
 ]
 SEARCH_CHOICES = [
-    Choice(name="web (banana-2.1, banana-pro)", value="web"),
-    Choice(name="web + images (banana-2.1)", value="web+image"),
+    Choice(name="web (banana-3, 2.1, pro)", value="web"),
+    Choice(name="web + images (banana-3, 2.1)", value="web+image"),
 ]
 
 OPTION_DESCRIPTIONS = {
     "model": "Image model (default: this channel's, see /imagemodel)",
     "aspect_ratio": "Shape of the image",
-    "size": "Resolution: 1K, 2K or 4K (bigger costs more)",
+    "size": "Resolution: 1K, 2K, 4K or 8K (bigger costs more)",
     "thinking": "How hard the model plans the image first",
     "search": "Ground the image in Google search results (for real places, people, events)",
 }

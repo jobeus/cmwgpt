@@ -125,7 +125,7 @@ def load_config(
         transcript_proxy=source.get("TRANSCRIPT_PROXY", ""),
         redis_url=source.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
         default_model=canonical_model(source.get("DEFAULT_MODEL", "sonnet")),
-        default_image_model=source.get("DEFAULT_IMAGE_MODEL", "gemini-nano-banana-2.1"),
+        default_image_model=source.get("DEFAULT_IMAGE_MODEL", "gemini-nano-banana-3"),
         reply_to_mentions=_read_bool(source.get("REPLY_TO_MENTIONS"), True),
         quiet_updates=_read_bool(source.get("QUIET_UPDATES"), False),
         include_num_chatlines=_read_int(source.get("INCLUDE_NUM_CHATLINES"), 10),

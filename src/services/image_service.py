@@ -10,10 +10,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 STANDARD_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
-# Only banana-2.1 takes these.
+# Only banana-3 and banana-2.1 take these.
 EXTREME_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
 ASPECT_RATIOS = STANDARD_ASPECT_RATIOS + EXTREME_ASPECT_RATIOS
-IMAGE_SIZES = ("1K", "2K", "4K")
+STANDARD_IMAGE_SIZES = ("1K", "2K", "4K")
+# Only banana-3 makes 8K.
+IMAGE_SIZES = STANDARD_IMAGE_SIZES + ("8K",)
 THINKING_LEVELS = ("minimal", "medium", "high")
 # "web" grounds the image in Google web results; "web+image" adds Google image search.
 SEARCH_MODES = ("web", "web+image")
@@ -41,16 +43,18 @@ class ImageModel:
 
 IMAGE_MODELS: Dict[str, ImageModel] = {
     m.id: m for m in (
-        ImageModel("gemini-nano-banana-2.1", "banana-2.1", ASPECT_RATIOS, IMAGE_SIZES,
+        ImageModel("gemini-nano-banana-3", "banana-3", ASPECT_RATIOS, IMAGE_SIZES,
+                   THINKING_LEVELS, SEARCH_MODES, 1.50, 7.50, 30.0),
+        ImageModel("gemini-nano-banana-2.1", "banana-2.1", ASPECT_RATIOS, STANDARD_IMAGE_SIZES,
                    THINKING_LEVELS, SEARCH_MODES, 1.50, 7.50, 30.0),
         # Always thinks, at a level that can't be set.
-        ImageModel("gemini-3-pro-image", "banana-pro", STANDARD_ASPECT_RATIOS, IMAGE_SIZES,
+        ImageModel("gemini-3-pro-image", "banana-pro", STANDARD_ASPECT_RATIOS, STANDARD_IMAGE_SIZES,
                    (), ("web",), 2.00, 12.00, 120.0),
         ImageModel("gemini-3.1-flash-lite-image", "banana-2-lite", STANDARD_ASPECT_RATIOS, ("1K",),
                    ("minimal", "high"), (), 0.25, 1.50, 30.0),
     )
 }
-DEFAULT_IMAGE_MODEL = "gemini-nano-banana-2.1"
+DEFAULT_IMAGE_MODEL = "gemini-nano-banana-3"
 
 
 @dataclass(frozen=True)

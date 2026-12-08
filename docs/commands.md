@@ -124,7 +124,8 @@ and need `GEMINI_API_KEY`.
 
 | Model | ID | Aspect ratios | Sizes | Thinking | Search |
 | --- | --- | --- | --- | --- | --- |
-| `banana-2.1` (default) | `gemini-nano-banana-2.1` | standard + `1:4`, `4:1`, `1:8`, `8:1` | 1K, 2K, 4K | minimal, medium, high | web, web+image |
+| `banana-3` (default) | `gemini-nano-banana-3` | standard + `1:4`, `4:1`, `1:8`, `8:1` | 1K, 2K, 4K, 8K | minimal, medium, high | web, web+image |
+| `banana-2.1` | `gemini-nano-banana-2.1` | standard + `1:4`, `4:1`, `1:8`, `8:1` | 1K, 2K, 4K | minimal, medium, high | web, web+image |
 | `banana-pro` | `gemini-3-pro-image` | standard | 1K, 2K, 4K | always on, not settable | web |
 | `banana-2-lite` | `gemini-3.1-flash-lite-image` | standard | 1K | minimal, high | none |
 

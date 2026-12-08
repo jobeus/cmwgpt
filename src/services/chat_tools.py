@@ -90,20 +90,23 @@ IMAGE_OPTION_PROPERTIES = {
         "enum": list(ASPECT_RATIOS),
         "description": (
             "Shape of the image: e.g. 9:16 or 2:3 for a portrait or phone wallpaper, 1:1 for an avatar, 16:9 "
-            "or 21:9 for a landscape or banner. The extreme 1:4, 4:1, 1:8 and 8:1 work on banana-2.1 only. "
+            "or 21:9 for a landscape or banner. The extreme 1:4, 4:1, 1:8 and 8:1 work on banana-3 and banana-2.1 only. "
             "draw defaults to 16:9; edit_image keeps the edited image's shape."
         ),
     },
     "size": {
         "type": "string",
         "enum": list(IMAGE_SIZES),
-        "description": "Resolution, default 1K. 2K and 4K cost more; use them only when asked for a big or detailed image.",
+        "description": (
+            "Resolution, default 1K. 2K, 4K and 8K cost more; use them only when asked for a big or detailed "
+            "image. 8K is banana-3 only."
+        ),
     },
     "thinking": {
         "type": "string",
         "enum": list(THINKING_LEVELS),
         "description": (
-            "How hard the model plans first (banana-2.1; banana-2-lite takes minimal or high). Use high for "
+            "How hard the model plans first (banana-3 and banana-2.1; banana-2-lite takes minimal or high). Use high for "
             "complex scenes, diagrams, or lots of text in the image."
         ),
     },
@@ -111,8 +114,9 @@ IMAGE_OPTION_PROPERTIES = {
         "type": "string",
         "enum": list(SEARCH_MODES),
         "description": (
-            "Ground the image in Google search (banana-2.1 and banana-pro): for real, current things such as "
-            "today's weather, a recent event, a real place or product. web+image (banana-2.1) also searches images."
+            "Ground the image in Google search (banana-3, banana-2.1 and banana-pro): for real, current things such "
+            "as today's weather, a recent event, a real place or product. web+image (banana-3, banana-2.1) also "
+            "searches images."
         ),
     },
 }

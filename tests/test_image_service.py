@@ -17,6 +17,7 @@ from src.services.image_service import (
     resolve_image_model,
 )
 
+BANANA3 = IMAGE_MODELS["gemini-nano-banana-3"]
 BANANA = IMAGE_MODELS["gemini-nano-banana-2.1"]
 PRO = IMAGE_MODELS["gemini-3-pro-image"]
 LITE = IMAGE_MODELS["gemini-3.1-flash-lite-image"]
@@ -26,8 +27,13 @@ class TestOptions(unittest.TestCase):
     def test_banana_takes_every_option(self):
         check_options(BANANA, ImageOptions(aspect_ratio="1:8", size="4K", thinking="medium", search="web+image"))
 
+    def test_banana_3_takes_every_option_and_8k(self):
+        check_options(BANANA3, ImageOptions(aspect_ratio="1:8", size="8K", thinking="medium", search="web+image"))
+
     def test_each_model_rejects_what_it_cant_do(self):
         cases = [
+            (BANANA, ImageOptions(size="8K"), "banana-2.1 doesn't support size 8K; it takes 1K, 2K, 4K."),
+            (PRO, ImageOptions(size="8K"), "banana-pro doesn't support size 8K"),
             (PRO, ImageOptions(aspect_ratio="8:1"), "banana-pro doesn't support aspect ratio 8:1"),
             (PRO, ImageOptions(thinking="high"), "banana-pro doesn't take a thinking level."),
             (PRO, ImageOptions(search="web+image"), "banana-pro doesn't support search web+image; it takes web."),
@@ -59,7 +65,7 @@ class TestResolve(unittest.TestCase):
         self.assertIs(resolve_image_model(self.state(None), 1, "gemini-3.1-flash-lite-image"), LITE)
 
     def test_retired_models_are_skipped(self):
-        self.assertIs(resolve_image_model(self.state("seedream"), 1, "seedream"), BANANA)
+        self.assertIs(resolve_image_model(self.state("seedream"), 1, "seedream"), BANANA3)
 
 
 class TestGenerateImage(unittest.IsolatedAsyncioTestCase):
