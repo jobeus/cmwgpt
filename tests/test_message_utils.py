@@ -53,3 +53,31 @@ class TestMessageUtils(unittest.TestCase):
         cleaned = message_utils.clean_reply(raw)
 
         self.assertEqual(cleaned, 'assistant:')
+
+
+class TestRestoreAnsiEscapes(unittest.TestCase):
+    ESC = "\x1b"
+
+    def test_bare_codes_in_an_ansi_block_get_their_esc(self):
+        # What Sonnet sent on 2026-12-08: the codes with no ESC in front.
+        raw = "Here's a demo:\n\n```ansi\n[1;31m▄▄▄[0m\n[1;33m█ AMAZON █[0m\n```\n\nNeat."
+        cleaned = message_utils.clean_reply(raw)
+        self.assertIn(f"```ansi\n{self.ESC}[1;31m▄▄▄{self.ESC}[0m\n{self.ESC}[1;33m█ AMAZON █{self.ESC}[0m\n```", cleaned)
+        self.assertTrue(cleaned.endswith("Neat."))
+
+    def test_spelled_out_and_real_escapes_become_one_esc(self):
+        raw = "```ansi\n\\u001b[32mgreen \\033[0m \x1b[34mblue ␛[0m\n```"
+        self.assertEqual(
+            message_utils.restore_ansi_escapes(raw),
+            f"```ansi\n{self.ESC}[32mgreen {self.ESC}[0m {self.ESC}[34mblue {self.ESC}[0m\n```",
+        )
+
+    def test_text_outside_ansi_blocks_is_left_alone(self):
+        raw = "Arrays look like [0m here.\n```python\nx = a[0m]\n```\n```ansi\n[31mred\n```"
+        cleaned = message_utils.restore_ansi_escapes(raw)
+        self.assertIn("Arrays look like [0m here.", cleaned)
+        self.assertIn("x = a[0m]", cleaned)
+        self.assertIn(f"{self.ESC}[31mred", cleaned)
+
+    def test_an_unclosed_block_mid_stream_is_handled(self):
+        self.assertEqual(message_utils.restore_ansi_escapes("```ansi\n[1;31m▄▄"), f"```ansi\n{self.ESC}[1;31m▄▄")

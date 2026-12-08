@@ -140,7 +140,27 @@ def clean_reply(response: str, bot_id: Optional[int] = None) -> str:
     cleaned = cleaned.replace('\\"', '"')
     cleaned = cleaned.replace("\\\\", "\\")
 
-    return cleaned
+    return restore_ansi_escapes(cleaned)
+
+
+# A ```ansi code block (Discord colours these), to its closing fence or, mid-stream, the end.
+_ANSI_FENCE = re.compile(r"(```ansi[ \t]*\n)(.*?)(```|\Z)", re.DOTALL | re.IGNORECASE)
+# A colour code with its ESC byte missing or written out as text: [1;31m, \u001b[0m, \033[32m, ...
+_ANSI_CODE = re.compile(r"(?:\x1b|\\u001b|\\x1b|\\033|\\e|␛|\^\[)?\[([0-9;]*)m")
+
+
+def restore_ansi_escapes(text: str) -> str:
+    """Give the colour codes in ```ansi blocks a real ESC byte, so Discord colours them.
+
+    Models write ``[1;31m`` without the (invisible) ESC in front, or spell it out as text, and
+    Discord then shows the codes as plain text. Only ```ansi blocks are changed.
+    """
+    if "```ansi" not in text.lower():
+        return text
+    return _ANSI_FENCE.sub(
+        lambda m: m.group(1) + _ANSI_CODE.sub(lambda c: f"\x1b[{c.group(1)}m", m.group(2)) + m.group(3),
+        text,
+    )
 
 
 def resolve_bot_id(
