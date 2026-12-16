@@ -1204,10 +1204,13 @@ def build_mention_tools(
     alpaca: Any = None,
     paper_trading: Any = None,
     giphy_api_key: str = "",
+    asker: Any = None,
 ) -> List[ChatTool]:
     """The tools for one mention, in a fixed order. Tools without their dependencies are left out.
 
     ``message`` is the mention; the tools that fetch or check Discord things need it.
+    ``asker`` is who the tools act for (permissions, reminders, trades): the mention's author
+    unless given (a reaction to one of the bot's messages acts for whoever reacted).
     ``video_loader`` is given for a Gemini chat model, which watches videos itself: it turns
     a link into a ``video`` block, and ``watch_youtube`` and a ``watch_video`` that returns
     the video replace ``summarize_youtube`` and the ``watch_video`` that returns a write-up.
@@ -1220,7 +1223,7 @@ def build_mention_tools(
     # GIFs this reply's searches found, by ID, so post_gif doesn't look them up again.
     found_gifs: Dict[str, Gif] = {}
     guild = getattr(message, "guild", None)
-    asker = getattr(message, "author", None)
+    asker = asker if asker is not None else getattr(message, "author", None)
 
     def image_result(text: str, result: ImageResult, preview: bytes, filename: str) -> ToolResult:
         if result.text:

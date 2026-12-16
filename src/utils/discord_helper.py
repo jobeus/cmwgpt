@@ -174,6 +174,48 @@ async def url_to_base64_data_url(url: str) -> str:
         raise
 
 
+# Custom emoji are fetched this big (Discord's CDN resizes them) for the model to look at.
+EMOJI_IMAGE_SIZE = 128
+# Transparent emoji go on Discord's dark-theme background, so they look as they do in the chat
+# (a plain RGB conversion would put them on black, where a dark emoji disappears).
+EMOJI_BACKGROUND = (49, 51, 56)
+
+
+def flatten_emoji(image_bytes: bytes, size: int = EMOJI_IMAGE_SIZE) -> bytes:
+    """An emoji image (first frame if animated) on an opaque background, as a PNG (CPU-bound)."""
+    img = Image.open(io.BytesIO(image_bytes))
+    img.seek(0)
+    img = img.convert("RGBA")
+    if img.width > size or img.height > size:
+        img.thumbnail((size, size), Image.Resampling.LANCZOS)
+    flat = Image.new("RGB", img.size, EMOJI_BACKGROUND)
+    flat.paste(img, mask=img.getchannel("A"))
+    out = io.BytesIO()
+    flat.save(out, format="PNG")
+    return out.getvalue()
+
+
+async def emoji_to_data_url(emoji: discord.PartialEmoji) -> Optional[str]:
+    """A custom emoji's picture as a PNG data URL; None for a Unicode emoji or when it can't be fetched."""
+    if not emoji.is_custom_emoji() or not emoji.id:
+        return None
+    url = f"https://cdn.discordapp.com/emojis/{emoji.id}.png?size={EMOJI_IMAGE_SIZE}"
+    cache_key = f"emoji:{emoji.id}"
+    cached = await _url_base64_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        response = await fetch_public(url, timeout=10.0, max_bytes=MAX_IMAGE_DOWNLOAD_BYTES)
+        response.raise_for_status()
+        png = await asyncio.to_thread(flatten_emoji, response.content)
+    except Exception as e:
+        logger.warning("Couldn't fetch the picture of emoji :%s: (%s): %s", emoji.name, emoji.id, e)
+        return None
+    data_url = f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}"
+    await _url_base64_cache.set(cache_key, data_url)
+    return data_url
+
+
 async def get_mention_legend(
         channel: discord.TextChannel,
         bot_user: discord.User) -> str:

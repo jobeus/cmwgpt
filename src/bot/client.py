@@ -4,6 +4,7 @@ Discord Bot Client - Main bot setup and event handling
 
 import asyncio
 import logging
+import time
 from typing import Any, Optional
 
 import discord
@@ -17,6 +18,7 @@ from src.bot.commands.cost import build_cost_commands
 from src.bot.commands.death import DeathCommands
 from src.bot.commands.memory import MemoryCommands
 from src.bot.commands.wikicount import WikiCountCommands
+from src.bot.handlers.mention import HISTORY_WINDOW_SECONDS, Reaction
 from src.services.model_catalog import is_model_unavailable
 from src.telemetry import instrument_command_tree
 from src.utils.git_utils import get_current_commit_hash
@@ -200,6 +202,10 @@ class DiscordBotClient:
         async def on_message(message: discord.Message):
             await self._handle_message(message)
 
+        @self.bot.event
+        async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+            await self._handle_reaction(payload)
+
     def _setup_commands(self) -> None:
         """Set up Discord slash commands."""
         image_commands = ImageCommands(
@@ -313,6 +319,39 @@ class DiscordBotClient:
 
         # Ensure other commands are still processed
         await self.bot.process_commands(message)
+
+    async def _handle_reaction(self, payload: discord.RawReactionActionEvent) -> None:
+        """Hand a reaction to one of the bot's recent messages to the mention handler.
+
+        Only while the channel's history window is open (the prompt cache is warm), and only
+        for people's reactions in a server's text channel. The model may then say something
+        or nothing.
+        """
+        bot_user = self.bot.user
+        if (bot_user is None or not self.config.reply_to_mentions or payload.guild_id is None
+                or payload.user_id == bot_user.id or payload.message_author_id != bot_user.id
+                or (payload.member is not None and payload.member.bot)):
+            return
+        if time.time() - discord.utils.snowflake_time(payload.message_id).timestamp() > HISTORY_WINDOW_SECONDS:
+            return
+        if not self.mention_handler.reaction_window_open(payload.channel_id):
+            return
+        channel = self.bot.get_channel(payload.channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        user = payload.member or channel.guild.get_member(payload.user_id)
+        if user is None:
+            return
+        message = discord.utils.get(self.bot.cached_messages, id=payload.message_id)
+        if message is None:
+            try:
+                message = await channel.fetch_message(payload.message_id)
+            except discord.HTTPException as e:
+                logger.warning("Couldn't fetch message %s that %s reacted to: %s", payload.message_id, user, e)
+                return
+        logger.info("%s reacted %s to message %s in #%s", user, payload.emoji, payload.message_id, channel)
+        self.mention_handler.add_reaction(
+            message, Reaction(user=user, emoji=payload.emoji), bot_user, self._channel_model(channel))
 
     async def shutdown(self) -> None:
         """Shut down services, then the Discord connection (which ends ``run``). Idempotent."""

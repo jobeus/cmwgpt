@@ -5,7 +5,9 @@ Mention Handler - Handles bot mentions and context preparation
 import asyncio
 import logging
 import time
-from datetime import datetime
+import unicodedata
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
@@ -13,7 +15,10 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 import discord
 import logfire
 
-from src.utils.discord_helper import get_mention_legend, attachment_to_base64_data_url, url_to_base64_data_url, transcribe_audio_attachment
+from src.utils.discord_helper import (
+    get_mention_legend, attachment_to_base64_data_url, emoji_to_data_url, url_to_base64_data_url,
+    transcribe_audio_attachment,
+)
 from src.config import get_owner_notes, get_user_status_lines
 from src.utils.discord_error_utils import best_effort_typing, concise_error
 from src.db.state_store import CONTEXT_TTL_SECONDS, StateStore
@@ -71,6 +76,71 @@ HISTORY_CACHE_MAX_CHANNELS = 200
 # Each channel's history window (when it was last extended, and the message it starts at),
 # in Redis so a restart within the hour sends the same history and still reads the prompt cache.
 HISTORY_WINDOW_KEY = "context:history_window"
+
+# Reactions to the bot's messages. While a channel's history window is open (so its prompt is
+# still cached), a reaction to one of the bot's messages gets a turn of its own, in which the
+# bot may say something or nothing. Reactions to the same message within this many seconds of
+# the first go in as one turn.
+REACTION_GATHER_SECONDS = 5.0
+# What the model replies with to say nothing about a reaction. Nothing is posted; what the
+# turn cost still counts toward /cost.
+NO_REPLY = "NO_REPLY"
+# How much of the reacted-to message the reaction block quotes.
+REACTED_MESSAGE_CHARS = 500
+# How many answered reactions are remembered, so taking one off and putting it back isn't
+# answered twice.
+MAX_REMEMBERED_REACTIONS = 2000
+
+
+@dataclass(frozen=True)
+class Reaction:
+    """Someone's emoji reaction to one of the bot's messages."""
+    user: Any  # the member who reacted
+    emoji: discord.PartialEmoji
+
+
+def emoji_label(emoji: discord.PartialEmoji) -> str:
+    """How a reaction's emoji is named to the model: ``:kekw:`` for a custom one, else the
+    emoji with its Unicode names, like ``😂 (face with tears of joy)``."""
+    if emoji.is_custom_emoji():
+        return f":{emoji.name}:" + (" (animated)" if emoji.animated else "")
+    text = str(emoji)
+    names = [unicodedata.name(ch, "").lower() for ch in text if ch not in "\u200d\ufe0e\ufe0f"]
+    names = [name for name in names if name]
+    return f"{text} ({', '.join(names)})" if names else text
+
+
+def is_no_reply(text: str) -> bool:
+    """Whether a reaction turn's reply means "say nothing": empty, or ``NO_REPLY`` anywhere in it."""
+    return not text.strip() or NO_REPLY in text.upper()
+
+
+def _reaction_block(message: discord.Message, reactions: Sequence[Reaction], pictures: Sequence[str]) -> str:
+    """The ``<reaction>`` block that ends a reaction turn. ``pictures`` are the labels of the
+    emoji whose pictures follow it."""
+    quote = COST_PREFIX_PATTERN.sub("", message.content or "").strip()
+    if len(quote) > REACTED_MESSAGE_CHARS:
+        quote = quote[:REACTED_MESSAGE_CHARS] + "..."
+    if not quote:
+        files = ", ".join(a.filename for a in getattr(message, "attachments", None) or [])
+        quote = f"[attached: {files}]" if files else "[no text]"
+    lines = []
+    for reaction in reactions:
+        label = emoji_label(reaction.emoji)
+        if reaction.emoji.is_custom_emoji():
+            label += ", one of this server's custom emoji" + (" (its picture is below)" if label in pictures else "")
+        lines.append(f"- <@{reaction.user.id}> reacted with {label}")
+    return (
+        "<reaction>\n"
+        "This isn't a mention: nobody asked you anything. Your message "
+        f"[{message.id}] just got emoji reactions:\n\"{quote}\"\n" + "\n".join(lines) + "\n\n"
+        "You may say something about it in the channel if that would add something: a comeback, a "
+        "thanks that fits, a follow-up to what the reaction says about your message. Most reactions "
+        "don't need an answer, so don't post just to acknowledge one. Reacting back with `react` and "
+        f"posting nothing is fine here. To post nothing, reply with exactly {NO_REPLY} and nothing else.\n"
+        "</reaction>"
+    )
+
 
 # The bot's description of its own architecture, so it can explain how it works. Models
 # without tools get it in the system prompt (whatever the channel's prompt is); models
@@ -182,14 +252,14 @@ def _context_reset_block(kept: int) -> str:
     )
 
 
-def _now_block(sent: datetime) -> str:
+def _now_block(sent: datetime, what: str = "This mention was sent") -> str:
     """The ``<now>`` block: the mention's Unix time, the anchor for Discord ``<t:...>`` timestamps.
 
     On the mention rather than the system prompt, since it changes with every request.
     """
     local = sent.astimezone(prompt_timezone())
     return (
-        f"<now>\nThis mention was sent at Unix time {int(sent.timestamp())}, which is "
+        f"<now>\n{what} at Unix time {int(sent.timestamp())}, which is "
         f"{local.strftime(PROMPT_TIMESTAMP_FORMAT)} in the header timestamps' zone (UTC{local:%z}).\n</now>"
     )
 
@@ -237,6 +307,7 @@ class MentionHandler:
         alpaca: Any = None,
         paper_trading: Any = None,
         giphy_api_key: str = "",
+        emoji_converter: Callable[[discord.PartialEmoji], Awaitable[Optional[str]]] = emoji_to_data_url,
     ):
         self._state_service = state_service
         self._gemini_service = gemini_service
@@ -264,6 +335,12 @@ class MentionHandler:
         self._alpaca = alpaca
         self._paper_trading = paper_trading
         self._giphy_api_key = giphy_api_key
+        self._emoji_converter = emoji_converter
+        # message ID -> the reactions to it gathered so far, while they wait to be queued
+        self._pending_reactions: Dict[int, List[Reaction]] = {}
+        # (message ID, user ID, emoji) of reactions already taken, in the order they came
+        self._taken_reactions: Dict[tuple, None] = {}
+        self._reaction_tasks: set = set()
         # Found once and kept, so the system prompt stays the same between requests. Reading
         # them takes seconds on a big log, so it starts with the bot (``warm_up``).
         self._irc_start: Optional[str] = None
@@ -332,13 +409,13 @@ class MentionHandler:
         tokens = service.history_tokens(channel_id, model) if service else 0
         return tokens if isinstance(tokens, int) else 0
 
-    def _build_tools(self, message: discord.Message, model: Optional[str] = None) -> List[ChatTool]:
+    def _build_tools(self, message: discord.Message, model: Optional[str] = None, asker: Any = None) -> List[ChatTool]:
         # A Gemini model watches videos itself; the others get them written up.
         native_video = model is not None and is_gemini_model(model)
         return build_mention_tools(
             guild_id=message.guild.id if message.guild else None,
             channel_id=message.channel.id,
-            user_id=message.author.id,
+            user_id=(asker or message.author).id,
             user_notes_provider=self._user_notes_provider,
             how_i_work_loader=_load_how_i_work,
             state_service=self._state_service,
@@ -358,6 +435,7 @@ class MentionHandler:
             alpaca=self._alpaca,
             paper_trading=self._paper_trading,
             giphy_api_key=self._giphy_api_key,
+            asker=asker,
         )
 
     def _store_history_cache(self, channel_id: int, timestamp: float, oldest_message: discord.Message) -> None:
@@ -520,6 +598,156 @@ class MentionHandler:
                     "Sorry, I encountered an unexpected error while processing your mention. Please try again later.",
                 )
 
+    def reaction_window_open(self, channel_id: int) -> bool:
+        """Whether a channel's history window is still open, so a reaction there would read the cached prompt."""
+        entry = self._history_cache.get(channel_id)
+        return entry is not None and time.time() - entry["timestamp"] <= HISTORY_WINDOW_SECONDS
+
+    def add_reaction(self, message: discord.Message, reaction: Reaction, bot_user: discord.User, model: str) -> None:
+        """Take a reaction to the bot's ``message``: reactions to it in the next few seconds are
+        gathered, then queued as one turn like a mention. A reaction already taken is ignored."""
+        key = (message.id, reaction.user.id, str(reaction.emoji))
+        if key in self._taken_reactions:
+            return
+        self._taken_reactions[key] = None
+        while len(self._taken_reactions) > MAX_REMEMBERED_REACTIONS:
+            del self._taken_reactions[next(iter(self._taken_reactions))]
+        pending = self._pending_reactions.get(message.id)
+        if pending is not None:
+            pending.append(reaction)
+            return
+        self._pending_reactions[message.id] = [reaction]
+        task = asyncio.create_task(self._queue_reactions(message, bot_user, model))
+        self._reaction_tasks.add(task)
+        task.add_done_callback(self._reaction_tasks.discard)
+
+    async def _queue_reactions(self, message: discord.Message, bot_user: discord.User, model: str) -> None:
+        await asyncio.sleep(REACTION_GATHER_SECONDS)
+        reactions = self._pending_reactions.pop(message.id, [])
+        if not reactions:
+            return
+
+        async def handler(message: discord.Message, bot_user: discord.User, model: str) -> None:
+            await self.handle_reactions(message, bot_user, model, reactions)
+
+        queued = await self._queue_service.queue_mention(
+            message=message, bot_user=bot_user, model=model, handler=handler)
+        if not queued:
+            logger.warning("Dropped %s reactions in #%s: the channel's queue is full", len(reactions), message.channel)
+
+    async def handle_reactions(
+            self,
+            message: discord.Message,
+            bot_user: discord.User,
+            model: str,
+            reactions: Sequence[Reaction]) -> None:
+        """Give the model a turn for ``reactions`` to the bot's ``message``; it may post a reply or nothing.
+
+        Either way what it cost is recorded, toward whoever reacted first.
+        """
+        if not reactions:
+            return
+        if not self.reaction_window_open(message.channel.id):
+            logger.info("Not answering the reactions in #%s: its history window closed while they waited",
+                        message.channel)
+            return
+        reactor = reactions[0].user
+        started = time.monotonic()
+        with logfire.span(
+            "reaction by {user} in #{channel}",
+            user=getattr(reactor, "name", None),
+            channel=getattr(message.channel, "name", None),
+            model=model,
+        ) as span, cost_scope(user_id=reactor.id, channel_id=message.channel.id) as ledger:
+            try:
+                await self._answer_reactions(message, bot_user, model, reactions, ledger)
+            finally:
+                record = mention_record(message, bot_user.id, model, ledger, seconds=time.monotonic() - started)
+                record.update(
+                    ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    user_id=reactor.id,
+                    user=getattr(reactor, "name", None),
+                    text="",
+                    reactions=[f"{r.user.id} {emoji_label(r.emoji)}" for r in reactions],
+                )
+                log_mention(record)
+                span.set_attributes(record)
+                if record.get("error"):
+                    span.set_level("error")
+
+    async def _reaction_blocks(self, message: discord.Message, reactions: Sequence[Reaction]) -> List[Dict[str, Any]]:
+        """The content of a reaction turn: the ``<reaction>`` block, then each custom emoji's picture."""
+        pictures: List[Dict[str, Any]] = []
+        labels: List[str] = []
+        for reaction in reactions:
+            label = emoji_label(reaction.emoji)
+            if not reaction.emoji.is_custom_emoji() or label in labels:
+                continue
+            data_url = await self._emoji_converter(reaction.emoji)
+            if data_url:
+                labels.append(label)
+                pictures += [
+                    {"type": "text", "text": f"The {label} emoji:"},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ]
+        return [{"type": "text", "text": _reaction_block(message, reactions, labels)}] + pictures
+
+    async def _answer_reactions(
+            self,
+            message: discord.Message,
+            bot_user: discord.User,
+            model: str,
+            reactions: Sequence[Reaction],
+            ledger: CostLedger) -> None:
+        # No typing indicator or preview: most reactions get no reply, and the channel shouldn't
+        # see the bot start one.
+        reactor = reactions[0].user
+        try:
+            tools = self._build_tools(message, model, asker=reactor) if self._uses_tools(model) else None
+            event = await self._reaction_blocks(message, reactions)
+            recent_messages, system_prompt = await self._prepare_mention_context(
+                message, bot_user, model=model, tools=tools, event=event)
+            reply_content, _cost = await dispatch_completion(
+                model=model,
+                messages=recent_messages,
+                system_prompt=system_prompt,
+                gemini_service=self._gemini_service,
+                anthropic_service=self._anthropic_service,
+                identity={"channel_id": message.channel.id, "discord_user_id": reactor.id},
+                tools=tools,
+                max_tokens=REPLY_MAX_TOKENS,
+            )
+            if isinstance(reply_content, dict) and "text" in reply_content:
+                reply_text = str(reply_content["text"] or "")
+                files_to_upload = reply_content.get("files", [])
+            else:
+                reply_text = str(reply_content or "")
+                files_to_upload = []
+
+            if is_no_reply(reply_text):
+                if not files_to_upload:
+                    ledger.stats["silent"] = True
+                    logger.info("Said nothing about the reactions to message %s in #%s ($%.4f)",
+                                message.id, message.channel, ledger.total)
+                    return
+                reply_text = reply_text.replace(NO_REPLY, "").strip()
+
+            cost = ledger.total
+            if cost > 0:
+                reply_text = f"[${cost:.3f}] {reply_text}"
+            await self._message_service.send_channel_reply(message.channel, reply_text, files_to_upload or None)
+            ledger.stats["reply_chars"] = len(reply_text)
+
+        except (GeminiServiceError, AnthropicServiceError) as e:
+            # Nobody asked for this turn, so a failure stays out of the channel.
+            ledger.stats["error"] = str(e)[:500]
+            logger.error("Model API error answering the reactions to message %s in #%s: %s",
+                         message.id, message.channel, e)
+        except Exception as e:
+            ledger.stats["error"] = f"{type(e).__name__}: {e}"[:500]
+            logger.exception("Unexpected error answering the reactions to message %s in #%s",
+                             message.id, message.channel)
+
     async def queue_reminder_task(
             self,
             reminder: Any,
@@ -584,6 +812,7 @@ class MentionHandler:
     async def _prepare_mention_context(
         self, message: discord.Message, bot_user: discord.User, model: Optional[str] = None,
         on_status: Optional[Callable[[str], None]] = None, tools: Optional[List[ChatTool]] = None,
+        event: Optional[List[Dict[str, Any]]] = None,
     ) -> tuple[List[Dict[str, Any]], str]:
         """
         Prepares the message list and system prompt for a mention.
@@ -598,13 +827,18 @@ class MentionHandler:
             model: The channel's model; decides which of the above it gets
             on_status: Hears what's being done, for the reply preview
             tools: The tools the reply will get, to describe in the prompt (built here if not given)
+            event: For a turn that isn't a mention (a reaction to ``message``, the bot's own): the
+                content of a last user turn, after the history in its own order. The mention's own
+                blocks (time zones, reply thread, notes) are left out; the system prompt and
+                history are the same as a mention's, so the prompt cache is read.
 
         Returns:
             Tuple of (OpenAI-style message list, system prompt string)
         """
-        logger.info(
-            "Mention by %s in #%s: %s", message.author, message.channel, message.content
-        )
+        if event is None:
+            logger.info(
+                "Mention by %s in #%s: %s", message.author, message.channel, message.content
+            )
 
         def status(text: str) -> None:
             if on_status:
@@ -659,7 +893,9 @@ class MentionHandler:
         else:
             history_msgs = await start_fresh_window()
 
-        history_msgs = _mention_last(_without_status_previews(history_msgs, bot_user.id), message)
+        history_msgs = _without_status_previews(history_msgs, bot_user.id)
+        if event is None:
+            history_msgs = _mention_last(history_msgs, message)
         # Models with tools look up memory and how_i_work themselves instead of getting them every time.
         uses_tools = self._uses_tools(model)
 
@@ -773,6 +1009,13 @@ class MentionHandler:
         dropped = cap_history_images(chat_context)
         if dropped:
             logger.info("Left the %s oldest images out of #%s's history", dropped, message.channel)
+        if event is not None:
+            # Its own turn with no message ID, so the history before it gets the cache breakpoint.
+            turn = [{"type": "text", "text": _context_reset_block(RESET_HISTORY_MESSAGES)}] if context_reset else []
+            turn += event
+            turn.append({"type": "text", "text": _now_block(datetime.now(timezone.utc), "The reactions came in")})
+            chat_context.append({"role": "user", "content": turn})
+            return chat_context, current_channel_system_prompt
         if not uses_tools:
             await self._append_user_notes(chat_context, message, history_msgs, bot_user)
         if context_reset:
