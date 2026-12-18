@@ -20,7 +20,7 @@ from src.services.paper_trading_service import PaperStore, PaperTradeError, Pape
 NOW = datetime(2026, 11, 12, 16, 0, tzinfo=timezone.utc)
 CALL = "AAPL261120C00200000"
 BTC = "BTC/USD"
-ALICE, BOB = 111111, 222222
+ALICE, BOB, BOT = 111111, 222222, 999999
 
 
 class FakeAlpaca:
@@ -358,9 +358,10 @@ class TestReading(GameCase):
 
 
 class TestTools(GameCase):
-    def tools(self, user_id: int) -> Dict[str, Any]:
+    def tools(self, user_id: int, bot_id: Optional[int] = None) -> Dict[str, Any]:
         author = SimpleNamespace(id=user_id)
-        message = SimpleNamespace(id=1, guild=None, author=author, channel=SimpleNamespace(id=5))
+        channel = SimpleNamespace(id=5, me=SimpleNamespace(id=bot_id)) if bot_id else SimpleNamespace(id=5)
+        message = SimpleNamespace(id=1, guild=None, author=author, channel=channel)
         built = build_mention_tools(
             guild_id=None, channel_id=5, user_id=user_id, user_notes_provider=None, how_i_work_loader=lambda: "",
             state_service=None, gemini_service=None, default_image_model=None, message=message,
@@ -368,7 +369,7 @@ class TestTools(GameCase):
         return {t.definition["name"]: t.run for t in built}
 
     def trade_args(self, **changes: Any) -> Dict[str, Any]:
-        return {"action": "buy", "symbol": "AAPL", "quantity": 0, "dollars": 0, "limit_price": 0,
+        return {"action": "buy", "account": "asker", "symbol": "AAPL", "quantity": 0, "dollars": 0, "limit_price": 0,
                 "order_number": 0, **changes}
 
     async def test_trades_are_for_whoever_asked(self):
@@ -382,6 +383,40 @@ class TestTools(GameCase):
         self.assertIn("AAPL: 10 shares", theirs.content[0]["text"])
         nobody = await self.tools(BOB)["paper_portfolio"]({"view": "player", "user_id": ""})
         self.assertIn(f"<@{BOB}> isn't in the game yet", nobody.content[0]["text"])
+
+    async def test_the_bot_trades_its_own_seat(self):
+        tools = self.tools(ALICE, bot_id=BOT)
+        result = await tools["paper_trade"](self.trade_args(account="mine", quantity=10))
+        text = result.content[0]["text"]
+        self.assertFalse(result.is_error)
+        self.assertTrue(text.startswith("That was your own seat. You just joined the game"))
+        self.assertNotIn("Reminder", text)
+        self.assertEqual(list(await self.store.players()), [BOT])
+        self.assertEqual(list(await self.store.positions(BOT)), ["AAPL"])
+
+        mine = (await tools["paper_portfolio"]({"view": "player", "user_id": "me"})).content[0]["text"]
+        self.assertTrue(mine.startswith(f"Your own seat. <@{BOT}>: worth"))
+        self.assertIn("AAPL: 10 shares", mine)
+
+        await tools["paper_trade"](self.trade_args(quantity=1))
+        self.assertEqual(sorted(await self.store.players()), sorted([ALICE, BOT]))
+        board = (await tools["paper_portfolio"]({"view": "leaderboard", "user_id": ""})).content[0]["text"]
+        self.assertIn(f"<@{BOT}> (you): worth", board)
+        self.assertIn("Reminder: you have a seat in this game too", board)
+
+    async def test_reminders_of_the_bots_seat(self):
+        tools = self.tools(ALICE, bot_id=BOT)
+        traded = (await tools["paper_trade"](self.trade_args(quantity=1))).content[0]["text"]
+        self.assertIn("account mine", traded)
+        before = (await tools["paper_portfolio"]({"view": "player", "user_id": "me"})).content[0]["text"]
+        self.assertTrue(before.startswith("You haven't joined yet"))
+        refused = await tools["paper_trade"](self.trade_args(account="mine", action="sell", quantity=1))
+        self.assertTrue(refused.is_error)
+        self.assertTrue(refused.content[0]["text"].startswith("Nothing was traded from your own seat."))
+        # Without the bot's own ID there's no seat to trade and no reminder of one.
+        plain = self.tools(BOB)
+        self.assertNotIn("Reminder", (await plain["paper_trade"](self.trade_args(quantity=1))).content[0]["text"])
+        self.assertTrue((await plain["paper_trade"](self.trade_args(account="mine", quantity=1))).is_error)
 
     async def test_a_refused_trade_is_an_error(self):
         result = await self.tools(ALICE)["paper_trade"](self.trade_args(action="sell", quantity=1))

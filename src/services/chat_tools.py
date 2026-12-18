@@ -595,15 +595,23 @@ MARKET_DATA_TOOL = {
     },
 }
 
+# Added to what the game's tools say about other players, so the model remembers it can play too.
+OWN_SEAT_REMINDER = ("\n\n(Reminder: you have a seat in this game too. If you feel like making a move of your own, "
+                     "paper_trade with account mine trades it, and paper_portfolio with user_id me shows it.)")
+
 PAPER_TRADE_TOOL = {
     "name": "paper_trade",
     "description": (
         "Trade in the channel's paper-trading game: play money on an Alpaca paper account, real market prices "
-        f"for stocks, options and crypto. Up to {MAX_PLAYERS} people get ${ALLOWANCE:,.0f} each, and someone "
-        "joins the first time they ask for a trade. Use it when the person asking tells you to buy or sell a "
-        "stock, option or coin for them, or to cancel their order. It always trades for the person who sent the "
-        "message: nobody can trade for someone else, so refuse that in words. Do what they asked, not what you'd "
-        "pick; if they leave the choice to you, say what you chose. `buy` takes a quantity (shares, fractions "
+        f"for stocks, options and crypto. Up to {MAX_PLAYERS} players get ${ALLOWANCE:,.0f} each, and someone "
+        "joins the first time they ask for a trade. You're a player too, with a seat of your own: `account` "
+        "`mine` trades your own money, joining with your first trade. Whenever the game comes up (someone "
+        "trades, checks a portfolio or the standings, or talks about a stock you could play) you may make a "
+        "trade of your own in the same reply: your own pick, size and timing, as you see fit, and say what you "
+        "did. People can suggest trades for your seat, but the call is yours. `account` `asker` trades for the "
+        "person who sent the message: use it when they tell you to buy or sell a stock, option or coin for them, "
+        "or to cancel their order. Nobody can trade for someone else, so refuse that in words. For them, do what "
+        "they asked, not what you'd pick; if they leave the choice to you, say what you chose. `buy` takes a quantity (shares, fractions "
         "allowed at market; whole option contracts; or coins, fractions allowed) or, for a stock or coin at "
         "market, a dollar amount. Coins are US-dollar pairs like BTC/USD. `sell` takes a quantity, or 0 to sell "
         "the whole position. The game is long-only: no short selling and no writing options, only selling what "
@@ -618,8 +626,8 @@ PAPER_TRADE_TOOL = {
         "cancelled. A buy sets cash aside until it fills (a market buy: the price plus a buffer). An option is "
         "one contract of 100 shares, named by its exact symbol from market_data's option_chain; options are "
         "never exercised, and one still held is sold automatically about 30 minutes before the close on its "
-        "expiration day. Stock splits are applied to players' shares automatically. `cancel` cancels the "
-        "player's open order by its number. Report the result as the tool gives it; don't claim a fill it "
+        "expiration day. Stock splits are applied to players' shares automatically. `cancel` cancels an "
+        "open order of the account's by its number. Report the result as the tool gives it; don't claim a fill it "
         "didn't report."
     ),
     "strict": True,
@@ -627,6 +635,11 @@ PAPER_TRADE_TOOL = {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["buy", "sell", "cancel"]},
+            "account": {
+                "type": "string",
+                "enum": ["asker", "mine"],
+                "description": "Whose money: asker for the person who sent the message, mine for your own seat.",
+            },
             "symbol": {
                 "type": "string",
                 "description": "The stock ticker, exact option symbol, or coin pair like BTC/USD. Empty for cancel.",
@@ -645,7 +658,7 @@ PAPER_TRADE_TOOL = {
             },
             "order_number": {"type": "integer", "description": "For cancel: the order's number. 0 otherwise."},
         },
-        "required": ["action", "symbol", "quantity", "dollars", "limit_price", "order_number"],
+        "required": ["action", "account", "symbol", "quantity", "dollars", "limit_price", "order_number"],
         "additionalProperties": False,
     },
 }
@@ -658,7 +671,9 @@ PAPER_PORTFOLIO_TOOL = {
         "doing', 'what do I own', 'did my order fill'. `leaderboard` ranks every player by what they're worth "
         "with their gain or loss, says how many seats and how much money are still unassigned, and checks the "
         "game's ledger against the Alpaca account: use it for channel standings or game stats. Anyone can look "
-        "at anyone's holdings. Looking doesn't join the game; only a first trade does."
+        "at anyone's holdings. Looking doesn't join the game; only a first trade does. You're a player too: "
+        "user_id `me` shows your own seat, and paper_trade with `account` `mine` trades it, so while you're "
+        "here you may make a move of your own."
     ),
     "strict": True,
     "input_schema": {
@@ -667,7 +682,8 @@ PAPER_PORTFOLIO_TOOL = {
             "view": {"type": "string", "enum": ["player", "leaderboard"]},
             "user_id": {
                 "type": "string",
-                "description": "For player: their Discord user ID, or empty for the person asking.",
+                "description": "For player: their Discord user ID, empty for the person asking, or 'me' for your "
+                               "own seat.",
             },
         },
         "required": ["view", "user_id"],
@@ -1224,6 +1240,9 @@ def build_mention_tools(
     found_gifs: Dict[str, Gif] = {}
     guild = getattr(message, "guild", None)
     asker = asker if asker is not None else getattr(message, "author", None)
+    # The bot's own account, for its seat in the paper-trading game.
+    me = getattr(guild, "me", None) or getattr(getattr(message, "channel", None), "me", None)
+    bot_id: Optional[int] = getattr(me, "id", None)
 
     def image_result(text: str, result: ImageResult, preview: bytes, filename: str) -> ToolResult:
         if result.text:
@@ -1632,31 +1651,51 @@ def build_mention_tools(
     async def paper_trade(args: Dict[str, Any]) -> ToolResult:
         assert paper_trading is not None  # only offered when set
         action = str(args.get("action") or "")
-        logger.info("[paper_trade tool] Channel %s User %s: %s", channel_id, user_id,
+        own = str(args.get("account") or "") == "mine"
+        if own and bot_id is None:
+            return text_result("Your own seat isn't available here.", is_error=True)
+        trader = bot_id if own and bot_id is not None else user_id
+        logger.info("[paper_trade tool] Channel %s User %s%s: %s", channel_id, user_id, " (own seat)" if own else "",
                     {k: v for k, v in args.items() if v})
         try:
             if action == "cancel":
-                return text_result(await paper_trading.cancel(user_id, _int_arg(args, "order_number")))
-            if action not in ("buy", "sell"):
+                text = await paper_trading.cancel(trader, _int_arg(args, "order_number"))
+            elif action not in ("buy", "sell"):
                 return text_result("The action is buy, sell or cancel.", is_error=True)
-            return text_result(await paper_trading.trade(
-                user_id, action, str(args.get("symbol") or ""), quantity=args.get("quantity") or 0,
-                dollars=args.get("dollars") or 0, limit_price=args.get("limit_price") or 0))
+            else:
+                text = await paper_trading.trade(
+                    trader, action, str(args.get("symbol") or ""), quantity=args.get("quantity") or 0,
+                    dollars=args.get("dollars") or 0, limit_price=args.get("limit_price") or 0)
         except (PaperTradeError, AlpacaError) as e:
-            return text_result(f"Nothing was traded. {e}", is_error=True)
+            return text_result(f"Nothing was traded{' from your own seat' if own else ''}. {e}", is_error=True)
+        if own:
+            return text_result("That was your own seat. " + text.replace("The player", "You"))
+        return text_result(text + (OWN_SEAT_REMINDER if bot_id is not None else ""))
 
     async def paper_portfolio(args: Dict[str, Any]) -> ToolResult:
         assert paper_trading is not None  # only offered when set
+        wanted = str(args.get("user_id") or "").strip()
+        own = wanted.lower() in ("me", "mine", "self", "you") or (bot_id is not None and wanted == str(bot_id))
+        reminder = OWN_SEAT_REMINDER if bot_id is not None and not own else ""
+        if own and bot_id is None:
+            return text_result("Your own seat isn't available here.", is_error=True)
         try:
             if str(args.get("view") or "") == "leaderboard":
-                return text_result(await paper_trading.leaderboard())
-            ids = _parse_ids([args.get("user_id")])
-            target = ids[0] if ids else user_id
+                board = await paper_trading.leaderboard()
+                if bot_id is not None:
+                    board = board.replace(f"<@{bot_id}>:", f"<@{bot_id}> (you):")
+                return text_result(board + reminder)
+            ids = _parse_ids([wanted])
+            target = bot_id if own and bot_id is not None else ids[0] if ids else user_id
             text = await paper_trading.portfolio(target)
         except AlpacaError as e:
             return text_result(str(e), is_error=True)
-        return text_result(text or f"<@{target}> isn't in the game yet. Someone joins, with ${ALLOWANCE:,.0f} of "
-                           "play money, the first time they ask for a trade.")
+        if own:
+            return text_result(f"Your own seat. {text}" if text else
+                               "You haven't joined yet: your first paper_trade with account mine gets you "
+                               f"${ALLOWANCE:,.0f} of play money, if a seat is free.")
+        return text_result((text or f"<@{target}> isn't in the game yet. Someone joins, with ${ALLOWANCE:,.0f} of "
+                            "play money, the first time they ask for a trade.") + reminder)
 
     async def election_results(args: Dict[str, Any]) -> ToolResult:
         def arg(key: str) -> str:
