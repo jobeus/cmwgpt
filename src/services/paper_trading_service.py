@@ -37,6 +37,12 @@ Redis keys:
 - ``cmwgpt:paper:splits:applied`` - set of the Alpaca corporate-action IDs of splits already applied
 - ``cmwgpt:paper:splits:since`` - the first trade date whose splits are applied (the day after the game
   started watching for them, so a split from before then is never applied to shares bought after it)
+- ``cmwgpt:paper:account`` - the key ID of the account the game moved to with a reset (``ALPACA_NEXT_API_KEY``),
+  so it stays on that account after a restart; kept by a reset
+
+A new season can start on a fresh paper account: with ``ALPACA_NEXT_API_KEY``/``ALPACA_NEXT_API_SECRET`` set, a
+reset with ``new_account`` checks those keys, forgets every player and moves the client (market data too) to
+them, leaving the old account as it was.
 """
 
 import asyncio
@@ -85,6 +91,7 @@ _OPEN_KEY = f"{KEY_PREFIX}paper:orders:open"
 _NEXT_KEY = f"{KEY_PREFIX}paper:orders:next"
 _SPLITS_KEY = f"{KEY_PREFIX}paper:splits:applied"
 _SPLITS_SINCE_KEY = f"{KEY_PREFIX}paper:splits:since"
+_ACCOUNT_KEY = f"{KEY_PREFIX}paper:account"
 
 Order = Dict[str, Any]
 
@@ -227,6 +234,12 @@ class PaperStore:
     async def set_splits_since(self, day: date) -> None:
         await self._redis.set(_SPLITS_SINCE_KEY, day.isoformat())
 
+    async def account_key(self) -> Optional[str]:
+        return await self._redis.get(_ACCOUNT_KEY)
+
+    async def set_account_key(self, key_id: str) -> None:
+        await self._redis.set(_ACCOUNT_KEY, key_id)
+
     async def wipe(self) -> None:
         """Forget every player, holding and order. Order numbers carry on."""
         keys = [_PLAYERS_KEY, _OPEN_KEY, _SPLITS_KEY, _SPLITS_SINCE_KEY]
@@ -246,8 +259,12 @@ class PaperTradingService:
         is_testing: bool = False,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        next_keys: Optional[Tuple[str, str]] = None,
     ):
         self.client = client
+        # The next season's account, which a reset with new_account moves to.
+        self._next_keys = next_keys
+        self._account_checked = False
         self._store = store or PaperStore()
         self._is_testing = is_testing
         self._now = now
@@ -282,6 +299,7 @@ class PaperTradingService:
     async def tick(self) -> None:
         """Bring open orders up to date, then deal with options at their expiration."""
         async with self._lock:
+            await self._use_saved_account()
             await self._sync()
             await self._handle_expirations()
 
@@ -442,6 +460,7 @@ class PaperTradingService:
         Raises ``PaperTradeError`` for a trade the game refuses and ``AlpacaError`` for one Alpaca does.
         """
         async with self._lock:
+            await self._use_saved_account()
             return await self._trade(user_id, side, clean_symbol(symbol), _d(quantity), _d(dollars), _d(limit_price))
 
     async def _trade(
@@ -585,6 +604,7 @@ class PaperTradingService:
     async def cancel(self, user_id: int, order_no: int) -> str:
         """Cancel one of ``user_id``'s open orders."""
         async with self._lock:
+            await self._use_saved_account()
             await self._sync()
             order = next((o for o in await self._store.open_orders()
                           if o["no"] == order_no and o["user_id"] == user_id), None)
@@ -682,6 +702,7 @@ class PaperTradingService:
     async def portfolio(self, user_id: int) -> str:
         """One player's cash, holdings and orders, or "" if they haven't joined."""
         async with self._lock:
+            await self._use_saved_account()
             await self._sync()
             player = (await self._store.players()).get(user_id)
             if player is None:
@@ -692,19 +713,25 @@ class PaperTradingService:
                 user_id, player, await self._store.open_orders(), marks, positions, detail=True)
             return text
 
+    async def _standings(self) -> Tuple[List[str], Dict[int, Dict[str, Dict[str, Any]]], int]:
+        """The ranked lines, everyone's holdings and how many players there are."""
+        players = await self._store.players()
+        holdings = {uid: await self._store.positions(uid) for uid in players}
+        open_orders = await self._store.open_orders()
+        marks = await self.client.prices(sorted({s for positions in holdings.values() for s in positions}))
+        reports = [await self._player_report(uid, player, open_orders, marks, holdings[uid], detail=False)
+                   for uid, player in players.items()]
+        lines = [f"{rank}. {text}" for rank, (_, text) in enumerate(sorted(reports, key=lambda r: -r[0]), 1)]
+        return lines, holdings, len(players)
+
     async def leaderboard(self) -> str:
         """Every player ranked by what they're worth, the seats left, and whether the ledger matches Alpaca."""
         async with self._lock:
+            await self._use_saved_account()
             await self._sync()
-            players = await self._store.players()
-            holdings = {uid: await self._store.positions(uid) for uid in players}
-            open_orders = await self._store.open_orders()
-            marks = await self.client.prices(sorted({s for positions in holdings.values() for s in positions}))
-            reports = [await self._player_report(uid, player, open_orders, marks, holdings[uid], detail=False)
-                       for uid, player in players.items()]
-            seats = MAX_PLAYERS - len(players)
-            lines = [f"{rank}. {text}" for rank, (_, text) in enumerate(sorted(reports, key=lambda r: -r[0]), 1)]
-            lines.append(f"{len(players)} of {MAX_PLAYERS} seats taken; {money(seats * ALLOWANCE)} unassigned. "
+            lines, holdings, count = await self._standings()
+            seats = MAX_PLAYERS - count
+            lines.append(f"{count} of {MAX_PLAYERS} seats taken; {money(seats * ALLOWANCE)} unassigned. "
                          "Someone joins by asking for their first trade.")
             lines.append(await self._drift(holdings))
             return "\n".join(lines)
@@ -734,14 +761,56 @@ class PaperTradingService:
                     "bot does that; it needs fixing by hand.")
         return "The ledger matches the Alpaca account's holdings."
 
-    async def reset(self) -> str:
-        """End the game: cancel every order, sell everything at Alpaca and forget every player."""
+    @property
+    def has_next_account(self) -> bool:
+        """Whether a next season's account is set up and the game isn't on it yet."""
+        return self._next_keys is not None and self.client.key_id != self._next_keys[0]
+
+    async def _use_saved_account(self) -> None:
+        """After a restart, go back to the next season's account if a reset already moved the game there."""
+        if self._account_checked:
+            return
+        self._account_checked = True
+        if self.has_next_account and self._next_keys and await self._store.account_key() == self._next_keys[0]:
+            await self.client.use_keys(*self._next_keys)
+            logger.info("[paper] On the next season's Alpaca account, as the last reset left it")
+
+    async def reset(self, *, new_account: bool = False) -> str:
+        """End the season: the final standings, then cancel every order, sell everything and forget every player.
+
+        With ``new_account`` the game moves to the next season's account instead, once its keys work, and the
+        old account is left as it was. Raises ``PaperTradeError`` when there's no account to move to.
+        """
         async with self._lock:
-            await self.client.close_everything()
-            await self._store.wipe()
+            await self._use_saved_account()
+            if new_account and not (self.has_next_account and self._next_keys):
+                raise PaperTradeError(
+                    "No new Alpaca account is waiting (ALPACA_NEXT_API_KEY and ALPACA_NEXT_API_SECRET), or the game "
+                    "is already on it. Nothing was reset.")
+            await self._sync()
+            ranked, _, _ = await self._standings()
+            standings = "Final standings:\n" + ("\n".join(ranked) if ranked else "nobody had joined")
+            if new_account and self._next_keys:
+                old = self.client.keys
+                await self.client.use_keys(*self._next_keys)
+                try:
+                    account = await self.client.account()
+                except AlpacaError as e:
+                    await self.client.use_keys(*old)
+                    raise PaperTradeError(f"The new account's keys didn't work, so nothing was reset. {e}") from e
+                await self._store.wipe()
+                await self._store.set_account_key(self._next_keys[0])
+                ending = (f"The game is reset and moved to a new Alpaca paper account (cash {money(account.get('cash'))}, "
+                          "status " + str(account.get("status") or "unknown") + "): every player and holding is "
+                          f"forgotten and all {MAX_PLAYERS} seats are open, ${ALLOWANCE:,.0f} each. The old account "
+                          "was left as it was.")
+            else:
+                await self.client.close_everything()
+                await self._store.wipe()
+                ending = (f"The game is reset: every player and holding is forgotten and all {MAX_PLAYERS} seats are "
+                          "open. Alpaca was told to cancel every order and sell every position (when the market is "
+                          "closed the sells wait for the open). The Alpaca account's own balance isn't put back to "
+                          "$1M; that's done from Alpaca's dashboard.")
             self._splits_checked = None
-            logger.warning("[paper] The game was reset")
-            return ("The game is reset: every player and holding is forgotten and all 10 seats are open. Alpaca was "
-                    "told to cancel every order and sell every position (when the market is closed the sells wait "
-                    "for the open). The Alpaca account's own balance isn't put back to $1M; that's done from "
-                    "Alpaca's dashboard.")
+            logger.warning("[paper] The game was reset%s", " onto the next season's account" if new_account else "")
+            return f"{standings}\n\n{ending}"

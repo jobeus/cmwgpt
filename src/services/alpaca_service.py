@@ -219,6 +219,21 @@ class AlpacaClient:
             await self._http.aclose()
             self._http = None
 
+    @property
+    def key_id(self) -> str:
+        """The API key ID in use (not the secret)."""
+        return self._headers["APCA-API-KEY-ID"]
+
+    @property
+    def keys(self) -> Tuple[str, str]:
+        return self._headers["APCA-API-KEY-ID"], self._headers["APCA-API-SECRET-KEY"]
+
+    async def use_keys(self, api_key: str, api_secret: str) -> None:
+        """Switch to another paper account's keys, for everything this client does from now on."""
+        await self.close()
+        self._headers = {"APCA-API-KEY-ID": api_key, "APCA-API-SECRET-KEY": api_secret}
+        self._cache.clear()
+
     async def _request(
         self, method: str, url: str, *, params: Optional[Dict[str, Any]] = None, body: Optional[Dict[str, Any]] = None,
     ) -> Any:
@@ -375,6 +390,13 @@ class AlpacaClient:
 
     async def cancel_order(self, order_id: str) -> None:
         await self._request("DELETE", f"{PAPER_URL}/orders/{order_id}")
+
+    async def account(self) -> Dict[str, Any]:
+        """The paper account: its ``cash``, ``equity``, ``status`` and so on."""
+        result = await self._request("GET", f"{PAPER_URL}/account")
+        if not isinstance(result, dict):
+            raise AlpacaError("Alpaca didn't return the account.")
+        return result
 
     async def positions(self) -> List[Dict[str, Any]]:
         return [p for p in await self._request("GET", f"{PAPER_URL}/positions") or [] if isinstance(p, dict)]

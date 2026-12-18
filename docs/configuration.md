@@ -33,6 +33,7 @@ These are loaded by `src/config.py`, except where a row names another file.
 | `OLD_QUOTE_BOT` | empty | No | Path to the old IRC quote bot's quotes (one per line); enables the chat models' `old_quotes` tool |
 | `GIPHY_API_KEY` | empty | No | A Giphy API key; enables the chat models' `search_gifs` and `post_gif` tools |
 | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | empty | No | Keys of an Alpaca **paper** trading account; enable the chat models' `market_data` tool and the paper-trading game (`paper_trade`, `paper_portfolio`). Orders only ever go to Alpaca's paper endpoint |
+| `ALPACA_NEXT_API_KEY`, `ALPACA_NEXT_API_SECRET` | empty | No | Keys of another paper account for the game's next season. An admin's `reset_market_game` (or `/resetmarketgame`) with `new_account` checks them, wipes the game and moves the client to them; Redis (`cmwgpt:paper:account`) keeps it there across restarts. Afterwards they can become `ALPACA_API_KEY`/`ALPACA_API_SECRET` |
 | `PACKAGE_UPDATE_CHECK_HOURS` | `6` | No | How often the bot asks pip whether newer packages are out and restarts to install them; `0` turns it off |
 | `QUIET_UPDATES` | `false` | No | Suppresses restart/update announcements |
 | `TRANSCRIPT_PROXY` | empty | No | Optional helper for transcript/media/article retrieval |

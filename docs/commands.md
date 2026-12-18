@@ -34,7 +34,7 @@ The bot's main chat experience is **mention-based**:
 | `/memory clear` | Privately forgets everything about you | persisted per user, per server |
 | `/fillmemory` | Rebuilds everyone's learned memory from the last 7 days (admin only) | rewrites every memory key |
 | `/wikicount` | Looks up a Wikipedia article's average monthly pageviews | runtime action |
-| `/resetmarketgame` | Wipes the paper-trading game: cancels every order and sells every position at Alpaca, forgets every player (admin only, needs `confirm:True`; only registered when Alpaca keys are set) | clears `cmwgpt:paper:*` in Redis |
+| `/resetmarketgame` | Ends the paper-trading game's season: posts the final standings, cancels every order and sells every position at Alpaca, forgets every player (admin only, needs `confirm:True`; only registered when Alpaca keys are set). `new_account:True` moves to the next season's account (`ALPACA_NEXT_API_KEY`) instead of selling | clears `cmwgpt:paper:*` in Redis |
 | `/cost` | Shows what the bot has spent today, in the last 7 days and this month, by provider | reads `cmwgpt:costs:<day>` in Redis |
 | `/restart` | Asks for a fresh release (latest code and packages) and restarts onto it | runtime action |
 

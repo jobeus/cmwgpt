@@ -691,6 +691,31 @@ PAPER_PORTFOLIO_TOOL = {
     },
 }
 
+RESET_MARKET_GAME_TOOL = {
+    "name": "reset_market_game",
+    "description": (
+        "End the paper-trading game's season. Only for a server admin, and only when an admin asks for it in so "
+        "many words, now or in a reminder task they set themselves; never on your own initiative and never for "
+        "anyone else. It can't be undone. It returns the final standings first (worth the most wins): announce "
+        "the winners from them. Then every player, holding and order is forgotten and all seats open again with "
+        "fresh money. `new_account` true also moves the game (and market_data) to the new Alpaca paper account "
+        "set up for the next season, with its own fresh $1,000,000, leaving the old account as it was; false keeps "
+        "the account and has Alpaca cancel every order and sell every position."
+    ),
+    "strict": True,
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "new_account": {
+                "type": "boolean",
+                "description": "True to move to the next season's account, false to keep the current one.",
+            },
+        },
+        "required": ["new_account"],
+        "additionalProperties": False,
+    },
+}
+
 ELECTION_RESULTS_TOOL = {
     "name": "election_results",
     "description": (
@@ -1697,6 +1722,23 @@ def build_mention_tools(
         return text_result((text or f"<@{target}> isn't in the game yet. Someone joins, with ${ALLOWANCE:,.0f} of "
                             "play money, the first time they ask for a trade.") + reminder)
 
+    async def reset_market_game(args: Dict[str, Any]) -> ToolResult:
+        assert paper_trading is not None  # only offered when set
+        member = asker
+        if getattr(member, "guild_permissions", None) is None and guild is not None:
+            member = guild.get_member(user_id)
+        if not getattr(getattr(member, "guild_permissions", None), "administrator", False):
+            return text_result("Only a server admin can reset the game. Nothing was reset.", is_error=True)
+        new_account = bool(args.get("new_account"))
+        logger.warning("[reset_market_game tool] Channel %s User %s: new_account=%s", channel_id, user_id, new_account)
+        try:
+            text = await paper_trading.reset(new_account=new_account)
+        except (PaperTradeError, AlpacaError) as e:
+            return text_result(f"Nothing was reset. {e}", is_error=True)
+        if bot_id is not None:
+            text = text.replace(f"<@{bot_id}>:", f"<@{bot_id}> (you):")
+        return text_result(text)
+
     async def election_results(args: Dict[str, Any]) -> ToolResult:
         def arg(key: str) -> str:
             return str(args.get(key) or "").strip()
@@ -1943,6 +1985,8 @@ def build_mention_tools(
     if paper_trading is not None and asker is not None:
         tools.append(ChatTool(PAPER_TRADE_TOOL, paper_trade, "calling the broker..."))
         tools.append(ChatTool(PAPER_PORTFOLIO_TOOL, paper_portfolio, "checking the books..."))
+        if guild is not None:
+            tools.append(ChatTool(RESET_MARKET_GAME_TOOL, reset_market_game, "closing the season..."))
     tools.append(ChatTool(ELECTION_RESULTS_TOOL, election_results, "counting the votes..."))
     tools.append(ChatTool(HOW_I_WORK_TOOL, how_i_work, "checking how I work..."))
     return tools

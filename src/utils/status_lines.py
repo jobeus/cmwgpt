@@ -313,6 +313,14 @@ STATUS_LINES: Dict[str, Tuple[str, ...]] = {
         "totting up the play money with a straight face...",
         "balancing the books of an economy that isn't happening...",
     ),
+    "closing the season...": (
+        "declaring a winner of a contest nobody paid to enter...",
+        "melting down the imaginary money to mint some more...",
+        "ringing the closing bell on an economy made of vibes...",
+        "handing out trophies carved from pure hypothetical...",
+        "wiping the slate. the losses were never real, and neither were the gains...",
+        "sweeping up the confetti of a fortune that didn't exist...",
+    ),
     "counting the votes...": (
         "counting the votes, an activity famous for going smoothly...",
         "checking who won, or who merely thinks so...",

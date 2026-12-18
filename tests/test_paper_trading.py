@@ -37,6 +37,21 @@ class FakeAlpaca:
         self.orders: Dict[str, Dict[str, Any]] = {}
         self.refuse: Optional[str] = None
         self.closed_everything = False
+        self.keys = ("OLDKEY", "oldsecret")
+        # Keys whose account Alpaca refuses.
+        self.bad_keys: List[str] = []
+
+    @property
+    def key_id(self) -> str:
+        return self.keys[0]
+
+    async def use_keys(self, api_key: str, api_secret: str) -> None:
+        self.keys = (api_key, api_secret)
+
+    async def account(self) -> Dict[str, Any]:
+        if self.key_id in self.bad_keys:
+            raise AlpacaError("Alpaca refused it (HTTP 401): unauthorized.")
+        return {"cash": "1000000", "status": "ACTIVE"}
 
     async def prices(self, symbols: List[str]) -> Dict[str, Decimal]:
         return {s: self.marks[s] for s in symbols if s in self.marks}
@@ -357,11 +372,66 @@ class TestReading(GameCase):
         self.assertEqual(await self.store.positions(ALICE), {})
 
 
+class TestSeasons(GameCase):
+    def with_next(self) -> PaperTradingService:
+        return PaperTradingService(
+            self.alpaca,  # type: ignore[arg-type]
+            store=self.store, now=lambda: self.now[0], next_keys=("NEWKEY", "newsecret"))
+
+    async def test_reset_gives_the_final_standings_first(self):
+        await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
+        text = await self.game.reset()
+        self.assertTrue(text.startswith(f"Final standings:\n1. <@{ALICE}>: worth $100,000.00"))
+        self.assertIn("The game is reset", text)
+        self.assertTrue(self.alpaca.closed_everything)
+        self.assertEqual(self.alpaca.key_id, "OLDKEY")
+
+    async def test_no_new_account_to_move_to(self):
+        await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
+        with self.assertRaises(PaperTradeError):
+            await self.game.reset(new_account=True)
+        self.assertEqual(list(await self.store.players()), [ALICE])
+
+    async def test_moving_to_the_new_account(self):
+        game = self.with_next()
+        await game.trade(ALICE, "buy", "AAPL", quantity=10)
+        text = await game.reset(new_account=True)
+        self.assertTrue(text.startswith(f"Final standings:\n1. <@{ALICE}>"))
+        self.assertIn("moved to a new Alpaca paper account (cash $1,000,000.00, status ACTIVE)", text)
+        self.assertEqual(self.alpaca.keys, ("NEWKEY", "newsecret"))
+        self.assertFalse(self.alpaca.closed_everything)
+        self.assertEqual(await self.store.players(), {})
+        self.assertFalse(game.has_next_account)
+        with self.assertRaises(PaperTradeError):
+            await game.reset(new_account=True)
+
+        # After a restart the client starts on the old keys and goes back to the new account.
+        self.alpaca.keys = ("OLDKEY", "oldsecret")
+        restarted = self.with_next()
+        await restarted.tick()
+        self.assertEqual(self.alpaca.key_id, "NEWKEY")
+
+    async def test_new_keys_that_dont_work_change_nothing(self):
+        game = self.with_next()
+        await game.trade(ALICE, "buy", "AAPL", quantity=10)
+        self.alpaca.bad_keys = ["NEWKEY"]
+        with self.assertRaises(PaperTradeError) as caught:
+            await game.reset(new_account=True)
+        self.assertIn("didn't work", str(caught.exception))
+        self.assertEqual(self.alpaca.key_id, "OLDKEY")
+        self.assertEqual(list(await self.store.players()), [ALICE])
+        self.assertIsNone(await self.store.account_key())
+
+    async def test_a_restart_without_a_move_stays_put(self):
+        await self.with_next().tick()
+        self.assertEqual(self.alpaca.key_id, "OLDKEY")
+
+
 class TestTools(GameCase):
-    def tools(self, user_id: int, bot_id: Optional[int] = None) -> Dict[str, Any]:
-        author = SimpleNamespace(id=user_id)
+    def tools(self, user_id: int, bot_id: Optional[int] = None, guild: Any = None, admin: bool = False) -> Dict[str, Any]:
+        author = SimpleNamespace(id=user_id, guild_permissions=SimpleNamespace(administrator=admin))
         channel = SimpleNamespace(id=5, me=SimpleNamespace(id=bot_id)) if bot_id else SimpleNamespace(id=5)
-        message = SimpleNamespace(id=1, guild=None, author=author, channel=channel)
+        message = SimpleNamespace(id=1, guild=guild, author=author, channel=channel)
         built = build_mention_tools(
             guild_id=None, channel_id=5, user_id=user_id, user_notes_provider=None, how_i_work_loader=lambda: "",
             state_service=None, gemini_service=None, default_image_model=None, message=message,
@@ -417,6 +487,21 @@ class TestTools(GameCase):
         plain = self.tools(BOB)
         self.assertNotIn("Reminder", (await plain["paper_trade"](self.trade_args(quantity=1))).content[0]["text"])
         self.assertTrue((await plain["paper_trade"](self.trade_args(account="mine", quantity=1))).is_error)
+
+    async def test_only_an_admin_resets(self):
+        guild = SimpleNamespace(id=7, me=SimpleNamespace(id=BOT), get_member=lambda _id: None)
+        await self.game.trade(ALICE, "buy", "AAPL", quantity=10)
+        refused = await self.tools(BOB, guild=guild)["reset_market_game"]({"new_account": False})
+        self.assertTrue(refused.is_error)
+        self.assertEqual(list(await self.store.players()), [ALICE])
+
+        done = await self.tools(BOB, guild=guild, admin=True)["reset_market_game"]({"new_account": False})
+        self.assertFalse(done.is_error)
+        self.assertIn(f"1. <@{ALICE}>: worth", done.content[0]["text"])
+        self.assertEqual(await self.store.players(), {})
+
+    def test_no_reset_tool_outside_a_server(self):
+        self.assertNotIn("reset_market_game", self.tools(ALICE))
 
     async def test_a_refused_trade_is_an_error(self):
         result = await self.tools(ALICE)["paper_trade"](self.trade_args(action="sell", quantity=1))

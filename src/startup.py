@@ -116,7 +116,11 @@ def create_services(config: Optional[AppConfig] = None) -> AppServices:
         alpaca_client = AlpacaClient(app_config.alpaca_api_key, app_config.alpaca_api_secret)
     # The game's ledger is in Redis, which tests don't have.
     paper_trading_service = (
-        PaperTradingService(alpaca_client) if alpaca_client is not None and not app_config.is_testing else None)
+        PaperTradingService(
+            alpaca_client,
+            next_keys=(app_config.alpaca_next_api_key, app_config.alpaca_next_api_secret)
+            if app_config.alpaca_next_api_key and app_config.alpaca_next_api_secret else None,
+        ) if alpaca_client is not None and not app_config.is_testing else None)
     video_watcher = VideoWatcher(gemini_service) if app_config.gemini_api_key else None
     irc_log = load_irc_log(app_config.irc_log_path, app_config.irc_nicks_path)
     mention_handler = MentionHandler(
