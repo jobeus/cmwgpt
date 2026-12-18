@@ -51,7 +51,7 @@ class FakeAlpaca:
     async def submit_order(self, order: Dict[str, Any]) -> Dict[str, Any]:
         if self.refuse:
             raise AlpacaError(self.refuse)
-        placed = {**order, "id": f"alpaca-{len(self.orders) + 1}", "status": "accepted", "filled_qty": "0",
+        placed: Dict[str, Any] = {**order, "id": f"alpaca-{len(self.orders) + 1}", "status": "accepted", "filled_qty": "0",
                   "filled_avg_price": None}
         self.orders[placed["id"]] = placed
         if (self.is_open or "/" in order["symbol"]) and order["type"] == "market":
