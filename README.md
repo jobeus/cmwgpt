@@ -133,3 +133,7 @@ The docs are meant to be read as a small system, not as isolated files:
 - `docs/deployment.md` - runtime/deployment notes
 - `docs/redis_setup.md` - Redis setup for memory and caches
 - `docs/troubleshooting.md` - common failure modes
+
+## License
+
+MIT. See [LICENSE](LICENSE).
