@@ -13,13 +13,16 @@ class FakeTextChannel:
 
 
 class TestDiscordBotClient(unittest.IsolatedAsyncioTestCase):
-    def make_client(self, *, reply_to_mentions=True, default_model="default-model", guild_id=""):
+    def make_client(self, *, reply_to_mentions=True, default_model="default-model", guild_id="",
+                    allowed_bot_ids=frozenset()):
         client = object.__new__(DiscordBotClient)
         client.config = SimpleNamespace(
             reply_to_mentions=reply_to_mentions,
             default_model=default_model,
             discord_guild_id=guild_id,
+            allowed_bot_ids=allowed_bot_ids,
         )
+        client._bot_mention_times = {}
         client.mention_handler = MagicMock()
         client.mention_handler.queue_mention = AsyncMock(return_value=True)
         client._ready_once_completed = False
@@ -50,7 +53,7 @@ class TestDiscordBotClient(unittest.IsolatedAsyncioTestCase):
     async def test_handle_message_ignores_bot_authored_messages(self):
         client, bot_user = self.make_client()
         message = SimpleNamespace(
-            author=SimpleNamespace(bot=True),
+            author=SimpleNamespace(bot=True, id=555),
             channel=FakeTextChannel(),
             mentions=[bot_user],
         )
@@ -60,6 +63,46 @@ class TestDiscordBotClient(unittest.IsolatedAsyncioTestCase):
 
         client.mention_handler.queue_mention.assert_not_awaited()
         client.bot.process_commands.assert_not_awaited()
+
+    async def test_handle_message_answers_an_allowed_bots_mention(self):
+        client, bot_user = self.make_client(allowed_bot_ids=frozenset({555}))
+        message = SimpleNamespace(
+            author=SimpleNamespace(bot=True, id=555),
+            channel=FakeTextChannel(),
+            mentions=[bot_user],
+        )
+        client._channel_model = MagicMock(return_value="default-model")
+
+        with patch("src.bot.client.discord.TextChannel", FakeTextChannel):
+            await client._handle_message(message)
+
+        client.mention_handler.queue_mention.assert_awaited_once_with(message, bot_user, "default-model")
+
+    async def test_handle_message_rate_limits_an_allowed_bot(self):
+        from src.bot.client import BOT_MENTIONS_PER_HOUR
+        client, bot_user = self.make_client(allowed_bot_ids=frozenset({555}))
+        client._channel_model = MagicMock(return_value="default-model")
+        other = SimpleNamespace(
+            author=SimpleNamespace(bot=True, id=556), channel=FakeTextChannel(), mentions=[bot_user])
+
+        with patch("src.bot.client.discord.TextChannel", FakeTextChannel):
+            for _ in range(BOT_MENTIONS_PER_HOUR + 3):
+                await client._handle_message(SimpleNamespace(
+                    author=SimpleNamespace(bot=True, id=555), channel=FakeTextChannel(), mentions=[bot_user]))
+            await client._handle_message(other)
+
+        # The allowed bot's extra mentions, and every mention from a bot that isn't allowed, are dropped.
+        self.assertEqual(client.mention_handler.queue_mention.await_count, BOT_MENTIONS_PER_HOUR)
+
+    async def test_handle_message_ignores_its_own_messages_even_when_allowed(self):
+        client, bot_user = self.make_client(allowed_bot_ids=frozenset({999}))
+        message = SimpleNamespace(
+            author=SimpleNamespace(bot=True, id=999), channel=FakeTextChannel(), mentions=[bot_user])
+
+        with patch("src.bot.client.discord.TextChannel", FakeTextChannel):
+            await client._handle_message(message)
+
+        client.mention_handler.queue_mention.assert_not_awaited()
 
     async def test_handle_message_ignores_non_text_channels(self):
         client, bot_user = self.make_client()

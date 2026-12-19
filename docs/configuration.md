@@ -34,6 +34,7 @@ These are loaded by `src/config.py`, except where a row names another file.
 | `GIPHY_API_KEY` | empty | No | A Giphy API key; enables the chat models' `search_gifs` and `post_gif` tools |
 | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | empty | No | Keys of an Alpaca **paper** trading account; enable the chat models' `market_data` tool and the paper-trading game (`paper_trade`, `paper_portfolio`). Orders only ever go to Alpaca's paper endpoint |
 | `ALPACA_NEXT_API_KEY`, `ALPACA_NEXT_API_SECRET` | empty | No | Keys of another paper account for the game's next season. An admin's `reset_market_game` (or `/resetmarketgame`) with `new_account` checks them, wipes the game and moves the client to them; Redis (`cmwgpt:paper:account`) keeps it there across restarts. Afterwards they can become `ALPACA_API_KEY`/`ALPACA_API_SECRET` |
+| `ALLOWED_BOT_IDS` | empty | No | Discord user IDs of other bots, comma- or space-separated, whose mentions are answered like a person's (so they can play the paper-trading game with their own seat). Every other bot is ignored. Each allowed bot gets at most 20 answered mentions an hour (`BOT_MENTIONS_PER_HOUR` in `src/bot/client.py`), so two bots can't answer each other forever |
 | `PACKAGE_UPDATE_CHECK_HOURS` | `6` | No | How often the bot asks pip whether newer packages are out and restarts to install them; `0` turns it off |
 | `QUIET_UPDATES` | `false` | No | Suppresses restart/update announcements |
 | `TRANSCRIPT_PROXY` | empty | No | Optional helper for transcript/media/article retrieval |

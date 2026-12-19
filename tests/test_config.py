@@ -140,3 +140,11 @@ def test_logs_channel_comes_from_discord_channel_id():
     assert load_config({"DISCORD_CHANNEL_ID": " 1234 "}, load_env_file=False).logs_channel_id == 1234
     assert load_config({"DISCORD_CHANNEL_ID": ""}, load_env_file=False).logs_channel_id is None
     assert load_config({}, load_env_file=False).logs_channel_id is None
+
+
+def test_allowed_bot_ids_take_commas_spaces_and_mentions():
+    from src.config import load_config
+
+    config = load_config({"ALLOWED_BOT_IDS": "1580516108182495236, <@42> 7,junk"}, load_env_file=False)
+    assert config.allowed_bot_ids == frozenset({1580516108182495236, 42, 7})
+    assert load_config({}, load_env_file=False).allowed_bot_ids == frozenset()

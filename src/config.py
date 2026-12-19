@@ -29,6 +29,12 @@ def _read_optional_int(value: Optional[str]) -> Optional[int]:
     return int(value) if value.isdigit() else None
 
 
+def _read_id_set(value: Optional[str]) -> frozenset:
+    """Discord IDs from a comma- or space-separated list; anything that isn't a number is skipped."""
+    parts = (value or "").replace(",", " ").split()
+    return frozenset(int(p.strip("<@!>")) for p in parts if p.strip("<@!>").isdigit())
+
+
 def _read_int(value: Optional[str], default: int) -> int:
     if value is None:
         return default
@@ -105,6 +111,9 @@ class AppConfig:
     alpaca_next_api_secret: str = ""
     # Giphy API key: the search_gifs and post_gif tools are off when unset.
     giphy_api_key: str = ""
+    # Other bots whose mentions are answered like a person's (every other bot is ignored), so they
+    # can play the paper-trading game; each one's mentions are rate-limited so two bots can't loop.
+    allowed_bot_ids: frozenset = frozenset()
 
 
 def load_config(
@@ -147,6 +156,7 @@ def load_config(
         alpaca_next_api_key=source.get("ALPACA_NEXT_API_KEY", "").strip(),
         alpaca_next_api_secret=source.get("ALPACA_NEXT_API_SECRET", "").strip(),
         giphy_api_key=source.get("GIPHY_API_KEY", "").strip(),
+        allowed_bot_ids=_read_id_set(source.get("ALLOWED_BOT_IDS")),
     )
 
 

@@ -5,7 +5,8 @@ Discord Bot Client - Main bot setup and event handling
 import asyncio
 import logging
 import time
-from typing import Any, Optional
+from collections import deque
+from typing import Any, Deque, Dict, Optional
 
 import discord
 from discord.ext import commands
@@ -25,6 +26,10 @@ from src.utils.git_utils import get_current_commit_hash
 
 logger = logging.getLogger(__name__)
 
+# How many mentions one allowed bot (ALLOWED_BOT_IDS) gets answered in an hour. Bounds the cost of
+# two bots answering each other in a loop; a bot playing the trading game needs far fewer.
+BOT_MENTIONS_PER_HOUR = 20
+
 
 class DiscordBotClient:
     """Main Discord bot client with event handling and command setup."""
@@ -38,6 +43,8 @@ class DiscordBotClient:
         # once-only work (command sync, service starts, announcements) only
         # runs on the first ready event.
         self._ready_once_completed = False
+        # When each allowed bot's recent mentions were answered, for BOT_MENTIONS_PER_HOUR.
+        self._bot_mention_times: Dict[int, Deque[float]] = {}
 
         intents = discord.Intents.default()
         intents.message_content = True
@@ -295,9 +302,10 @@ class DiscordBotClient:
         Args:
             message: The Discord message to handle
         """
-        # Ignore bots and DMs
-        if message.author.bot or not isinstance(
-                message.channel, discord.TextChannel):
+        # Ignore DMs, and bots other than the ones ALLOWED_BOT_IDS lets in
+        if not isinstance(message.channel, discord.TextChannel):
+            return
+        if message.author.bot and not self._allowed_bot_message(message):
             return
 
         if self.bot.user and self.bot.user in message.mentions and self.config.reply_to_mentions:
@@ -319,6 +327,27 @@ class DiscordBotClient:
 
         # Ensure other commands are still processed
         await self.bot.process_commands(message)
+
+    def _allowed_bot_message(self, message: discord.Message) -> bool:
+        """Whether a bot's message is let through: the bot is in ALLOWED_BOT_IDS, it isn't this bot,
+        and, when it mentions this bot, it's had fewer than BOT_MENTIONS_PER_HOUR answered this hour."""
+        author_id = message.author.id
+        if author_id not in getattr(self.config, "allowed_bot_ids", ()):
+            return False
+        if self.bot.user is None or author_id == self.bot.user.id:
+            return False
+        if self.bot.user not in message.mentions:
+            return True
+        times = self._bot_mention_times.setdefault(author_id, deque())
+        now = time.monotonic()
+        while times and now - times[0] > 3600:
+            times.popleft()
+        if len(times) >= BOT_MENTIONS_PER_HOUR:
+            logger.warning("Ignoring a mention from bot %s in #%s: it's had %s answered this hour",
+                           message.author, message.channel, BOT_MENTIONS_PER_HOUR)
+            return False
+        times.append(now)
+        return True
 
     async def _handle_reaction(self, payload: discord.RawReactionActionEvent) -> None:
         """Hand a reaction to one of the bot's recent messages to the mention handler.
