@@ -45,13 +45,14 @@ jobs:
         make test
 
   deploy:
-    # Tell the running bot about the new commit once tests pass on main.
+    # Tell deployd on grizzly about the new commit once tests pass on main.
+    # No concurrency group: deployd always deploys the tip of main (the sha sent only says whether
+    # that is already live) and queues a request that arrives mid-deploy, so every run just asks.
+    # A group with cancel-in-progress let an older commit's run, whose tests finished later,
+    # cancel the newer commit's deploy job.
     needs: python
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    concurrency:
-      group: deploy
-      cancel-in-progress: true
     steps:
     - name: Notify bot
       env:
