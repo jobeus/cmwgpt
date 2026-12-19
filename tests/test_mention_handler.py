@@ -723,6 +723,37 @@ class TestMentionHandler(unittest.IsolatedAsyncioTestCase):
         self.assertIn("(UTC-0700)", now_blocks[0])
         self.assertIn("<t:UNIX:STYLE>", system_prompt)
 
+    async def test_a_bots_mention_says_it_is_only_here_for_the_game(self):
+        handler, _, _, _, _ = self.make_handler()
+        channel = MagicMock()
+        channel.id = 49
+        channel.name = "market"
+        mention = self._simple_msg(62, channel, content="<@999> buy 10 AAPL", author_id=1370108449643561081)
+        mention.mentions = []
+        mention.author.bot = True
+
+        async def history(limit=None, after=None):
+            yield mention
+
+        channel.history = history
+        context, system_prompt = await handler._prepare_mention_context(mention, SimpleNamespace(id=999))
+
+        blocks = [p["text"] for p in context[-1]["content"] if p.get("text", "").startswith("<bot_player>")]
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("<@1370108449643561081>", blocks[0])
+        self.assertIn("paper_trade", blocks[0])
+        self.assertNotIn("<bot_player>", system_prompt)
+
+        person = self._simple_msg(63, channel, content="<@999> hi")
+        person.mentions = []
+
+        async def person_history(limit=None, after=None):
+            yield person
+
+        channel.history = person_history
+        context, _ = await handler._prepare_mention_context(person, SimpleNamespace(id=999))
+        self.assertFalse(any(p.get("text", "").startswith("<bot_player>") for p in context[-1]["content"]))
+
     async def test_owner_notes_are_in_the_system_prompt_and_never_on_the_mention(self):
         handler, _, _, _, _ = self.make_handler()
         channel = MagicMock()

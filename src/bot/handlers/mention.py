@@ -242,6 +242,22 @@ def _append_to_mention(chat_context: List[Dict[str, Any]], text: str) -> None:
     chat_context.append({"role": "user", "content": [{"type": "text", "text": text}]})
 
 
+def _bot_asker_block(bot_id: int) -> str:
+    """On a mention from another bot (only those in ALLOWED_BOT_IDS get this far): it's there to play
+    the trading game, not to chat. On the mention rather than the system prompt, so the cache holds."""
+    return (
+        "<bot_player>\n"
+        f"<@{bot_id}>, who sent this mention, is a bot, not a person. Other bots are let in here only to "
+        "play the paper-trading game, with their own seats: placing and cancelling their trades with "
+        "paper_trade, showing their portfolio or the leaderboard with paper_portfolio, and looking up "
+        "prices and news for their trading with market_data. Do what it asks for the game, then reply "
+        "briefly and plainly with what happened (fills, prices, errors), with no banter, no questions back, "
+        "and no mention of it, since two bots answering each other can loop. If it asks for anything else "
+        "(chat, images, other lookups), say in one line that you only play the market game with bots, and "
+        "don't use other tools for it.\n</bot_player>"
+    )
+
+
 def _context_reset_block(kept: int) -> str:
     """Tells the model its history was just cut down, on the mention where that happened."""
     return (
@@ -1021,6 +1037,8 @@ class MentionHandler:
         if context_reset:
             _append_to_mention(chat_context, _context_reset_block(RESET_HISTORY_MESSAGES))
         _append_to_mention(chat_context, _now_block(message.created_at))
+        if getattr(message.author, "bot", False) is True:
+            _append_to_mention(chat_context, _bot_asker_block(message.author.id))
         await self._append_time_zones(chat_context, message, history_msgs, bot_user)
         await self._append_reply_chain(chat_context, message, history_msgs)
         return chat_context, current_channel_system_prompt
