@@ -18,8 +18,8 @@ class ModelOption:
 
 
 MODEL_OPTIONS: List[ModelOption] = [
-    ModelOption("sonnet", "sonnet (claude-sonnet-5.5)", "anthropic"),
-    ModelOption("opus", "opus (claude-opus-5.5)", "anthropic"),
+    ModelOption("sonnet", "sonnet (claude-sonnet-5.6)", "anthropic"),
+    ModelOption("opus", "opus (claude-opus-5.6)", "anthropic"),
     ModelOption("haiku", "haiku (claude-haiku-5.5)", "anthropic"),
     ModelOption("hydrogen", "hydrogen (gemini-4-hydrogen)", "gemini"),
     ModelOption("argon", "argon (gemini-4-argon)", "gemini"),

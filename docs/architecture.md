@@ -239,7 +239,7 @@ A tool is left out when its dependency isn't configured (no `IRC_LOG` means no I
 | `election_results` | `src/services/election_service.py`: civicAPI's public `race/search` (up to 500 fetched, then ranked by votes here, since its own order puts national races after regional ones) and `race/{id}`, retrying its 503s when overloaded. No key, no cache; every result credits civicAPI, which its terms require | — |
 | `how_i_work` | `src/prompts/how_i_work.txt` | — |
 | `query_run`, `query_schema_reference`, `query_find_exceptions_in_file`, `issue_list`, `search_logs`, `get_trace`, `logs_around`, `llm_usage`, `deploy_history`, `service_status`, `list_projects` (one channel only) | neon's MCP server through the Claude API's MCP connector, added by `AnthropicService`, so the bot can read its own logs | `NEON_READ_TOKEN`, `NEON_MCP_URL`, `DISCORD_CHANNEL_ID` |
-| `advisor` (sonnet and haiku) | the Claude API's advisor tool, added by `AnthropicService`: the API runs a stronger model (`claude-opus-5-5` for sonnet, `claude-sonnet-5-5` for haiku) on the transcript and returns its advice within the same request | — |
+| `advisor` (sonnet and haiku) | the Claude API's advisor tool, added by `AnthropicService`: the API runs a stronger model (`claude-opus-5-6` for sonnet, `claude-sonnet-5-6` for haiku) on the transcript and returns its advice within the same request | — |
 
 ### Adding a tool
 

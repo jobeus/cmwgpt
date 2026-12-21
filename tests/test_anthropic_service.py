@@ -46,7 +46,7 @@ def _usage(input_tokens=1000, output_tokens=500, searches=0):
 
 
 def _response(text="hello", stop_reason="end_turn", usage=None, content=None, stop_details=None,
-              id="msg_1", diagnostics=None, model="claude-sonnet-5-5"):
+              id="msg_1", diagnostics=None, model="claude-sonnet-5-6"):
     return SimpleNamespace(
         id=id,
         diagnostics=diagnostics,
@@ -183,7 +183,7 @@ class TestAnthropicService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "hi there")
         self.assertGreater(cost, 0)
         kwargs = client.beta.messages.create.call_args.kwargs
-        self.assertEqual(kwargs["model"], "claude-sonnet-5-5")
+        self.assertEqual(kwargs["model"], "claude-sonnet-5-6")
         self.assertEqual(kwargs["system"][0]["text"], "be nice")
         self.assertEqual(kwargs["system"][0]["cache_control"], {"type": "ephemeral"})
         self.assertEqual(kwargs["tools"][0]["type"], "web_search_20260209")
@@ -208,11 +208,11 @@ class TestAnthropicService(unittest.IsolatedAsyncioTestCase):
 
     async def test_opus_uses_its_model_effort_and_price(self):
         usage = _usage(input_tokens=1_000_000, output_tokens=0)
-        service, client = self.make_service(_response("deep", usage=usage, model="claude-opus-5-5"))
+        service, client = self.make_service(_response("deep", usage=usage, model="claude-opus-5-6"))
         _, cost = await service.get_chat_completion(
             model="opus", messages=[{"role": "user", "content": "q"}])
         kwargs = client.beta.messages.create.call_args.kwargs
-        self.assertEqual(kwargs["model"], "claude-opus-5-5")
+        self.assertEqual(kwargs["model"], "claude-opus-5-6")
         self.assertEqual(kwargs["output_config"], {"effort": "low"})
         self.assertAlmostEqual(cost, 4.00)
 
@@ -237,10 +237,10 @@ class TestAnthropicService(unittest.IsolatedAsyncioTestCase):
     async def test_sonnet_and_haiku_get_a_stronger_advisor_and_opus_does_not(self):
         service, client = self.make_service(_response("a"), _response("b"), _response("c"), _response("d"))
         for model, channel_id, offered in (
-            ("sonnet", 7, "claude-opus-5-5"),
+            ("sonnet", 7, "claude-opus-5-6"),
             ("sonnet", None, None),  # a background job
             ("opus", 7, None),
-            ("haiku", 7, "claude-sonnet-5-5"),
+            ("haiku", 7, "claude-sonnet-5-6"),
         ):
             await service.get_chat_completion(
                 model=model, messages=[{"role": "user", "content": "q"}], channel_id=channel_id)
@@ -257,7 +257,7 @@ class TestAnthropicService(unittest.IsolatedAsyncioTestCase):
         usage = _usage(input_tokens=1_000_000, output_tokens=0)
         usage.iterations = [
             SimpleNamespace(type="message", input_tokens=1_000_000, output_tokens=0),
-            SimpleNamespace(type="advisor_message", model="claude-opus-5-5", input_tokens=1_000_000,
+            SimpleNamespace(type="advisor_message", model="claude-opus-5-6", input_tokens=1_000_000,
                             output_tokens=100_000, cache_read_input_tokens=0, cache_creation_input_tokens=0),
         ]
         service, _ = self.make_service(_response("advised", usage=usage))
@@ -284,7 +284,7 @@ class TestAnthropicService(unittest.IsolatedAsyncioTestCase):
 
     async def test_fallback_turn_is_priced_at_the_serving_model(self):
         usage = _usage(input_tokens=1_000_000, output_tokens=0)
-        service, _ = self.make_service(_response("rescued", usage=usage, model="claude-sonnet-5-5"))
+        service, _ = self.make_service(_response("rescued", usage=usage, model="claude-sonnet-5-6"))
         _, cost = await service.get_chat_completion(
             model="opus", messages=[{"role": "user", "content": "q"}])
         self.assertAlmostEqual(cost, 2.00)
@@ -1052,6 +1052,43 @@ class TestClientTools(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mcp_servers", retry)
         self.assertFalse(any(t.get("type") == "mcp_toolset" for t in retry["tools"]))
         self.assertNotIn("mcp-client-2025-11-20", retry["betas"])
+
+    async def test_a_logs_mcp_failure_after_a_tool_round_drops_the_earlier_thinking(self):
+        request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        down = anthropic.BadRequestError(
+            "mcp_servers[0] 'neon': Connection error while communicating with MCP server.",
+            response=httpx.Response(400, request=request), body=None)
+        call = SimpleNamespace(type="tool_use", id="toolu_1", name="recall_channel", input={})
+        service, client = self.make_service(
+            _response(stop_reason="tool_use", content=[call]), down, _response("answer"))
+        service._neon_read_token = "nnr_read"
+        service._neon_mcp_url = "https://neon-edge.example/mcp"
+        service._logs_channel_id = 42
+
+        text, _ = await service.get_chat_completion(
+            model="sonnet", messages=USER, tools=[self.tool()], channel_id=42)
+
+        self.assertEqual(text, "answer")
+        first, _, retry = (c.kwargs for c in client.beta.messages.create.call_args_list)
+        self.assertNotIn("thinking", first)
+        self.assertEqual(retry["thinking"]["block_binding"], {"prefix_mismatch_behavior": "drop_block"})
+        self.assertIn("thinking-binding-controls-2026-08-01", retry["betas"])
+
+    async def test_a_schema_failure_is_discarded_and_asked_again_once(self):
+        call = SimpleNamespace(type="tool_use", id="toolu_1", name="recall_channel", input={})
+        failed = _response(stop_reason="schema_enforcement_failed", content=[
+            SimpleNamespace(type="text", text="let me che"), call])
+        tool = self.tool()
+        service, client = self.make_service(failed, _response("answer"))
+        text, cost = await service.get_chat_completion(model="sonnet", messages=USER, tools=[tool])
+        self.assertEqual(text, "answer")
+        self.assertAlmostEqual(cost, 2 * _usage_cost(_usage(), DIRECT_MODELS["sonnet"]))
+        tool.run.assert_not_awaited()
+
+        service, client = self.make_service(failed, failed)
+        with self.assertRaises(AnthropicServiceError):
+            await service.get_chat_completion(model="sonnet", messages=USER, tools=[tool])
+        self.assertEqual(client.beta.messages.create.await_count, 2)
 
     async def test_a_failing_tool_becomes_an_error_result(self):
         call = SimpleNamespace(type="tool_use", id="toolu_1", name="recall_channel", input={})

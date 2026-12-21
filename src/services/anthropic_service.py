@@ -58,9 +58,9 @@ class DirectModel:
 DIRECT_MODELS: Dict[str, DirectModel] = {
     # ``medium``: at ``low`` Sonnet 5.5 skipped web searches it should have made. Its thinking
     # stays out of the reply; only text blocks are streamed and posted.
-    "sonnet": DirectModel("claude-sonnet-5-5", 2.00, 10.00, 2.50, 0.10, effort="medium"),
-    # Opus 5.5 can't turn thinking off; its default ``medium`` overthinks chat, so run it at ``low``.
-    "opus": DirectModel("claude-opus-5-5", 4.00, 20.00, 5.00, 0.20, effort="low"),
+    "sonnet": DirectModel("claude-sonnet-5-6", 2.00, 10.00, 2.50, 0.10, effort="medium"),
+    # Opus can't turn thinking off; at its default ``medium`` Opus 5.5 overthought chat, so run it at ``low``.
+    "opus": DirectModel("claude-opus-5-6", 4.00, 20.00, 5.00, 0.20, effort="low"),
     # ``medium`` (its default): Haiku 5.5 is the likeliest to skip a search it needs at ``low``.
     # It has no server-side fallback, and prompts over 100K tokens cost 5x.
     "haiku": DirectModel(
@@ -103,6 +103,8 @@ CUT_OFF_NOTE = "\n-# (cut off: that hit my length limit)"
 TOOL_MARKUP = re.compile(r"<(?:invoke|parameter) name=|</?function_calls>|</?antml:")
 # Requests re-sent after the model typed out tool calls, before giving up.
 MAX_TOOL_MARKUP_RETRIES = 1
+# Requests re-sent after the output never matched a strict tool's schema, before giving up.
+MAX_SCHEMA_RETRIES = 1
 WEB_SEARCH_MAX_USES = 10
 # Server-side Python sandbox, offered with client tools (mention replies). It's free alongside
 # web search. Files it saves come back as file IDs and are attached to the reply.
@@ -116,9 +118,10 @@ MAX_CONTINUATIONS = 5
 # The API's advisor tool: mid-reply, the model can ask a stronger one for guidance. The API runs
 # that model itself on the whole transcript and hands the advice back within the same request.
 # Bot model alias -> the advisor's API model; only the models listed here get the tool.
-ADVISOR_MODELS = {"sonnet": "claude-opus-5-5", "haiku": "claude-sonnet-5-5"}
+ADVISOR_MODELS = {"sonnet": "claude-opus-5-6", "haiku": "claude-sonnet-5-6"}
 ADVISOR_BETA = "advisor-tool-2026-03-01"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 # Advisor calls per reply, across its tool rounds, and the output cap (thinking included) of each.
 ADVISOR_MAX_USES = 2
 ADVISOR_MAX_TOKENS = 2048
@@ -184,6 +187,19 @@ def _without_logs_mcp(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     trimmed["tools"] = [t for t in kwargs.get("tools", []) if t.get("type") != "mcp_toolset"]
     trimmed["betas"] = [b for b in kwargs.get("betas", []) if b != MCP_BETA]
     return trimmed
+
+
+def _dropping_stale_thinking(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """``kwargs`` letting the API drop thinking blocks written before ``tools`` changed.
+
+    A thinking block is only valid with the tools it was written under; sending one back after
+    a change is otherwise a 400.
+    """
+    return {
+        **kwargs,
+        "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+        "betas": kwargs.get("betas", []) + [THINKING_BINDING_BETA],
+    }
 
 
 def _is_mcp_error(error: anthropic.BadRequestError) -> bool:
@@ -840,11 +856,13 @@ class AnthropicService:
         cap_raised = False
         strict_dropped = False
         markup_retries = 0
+        schema_retries = 0
         tool_rounds = 0
         first_prompt_tokens: Optional[int] = None
         try:
             while True:
                 status(THINKING_STATUS)
+                files_before = len(code_file_ids)
                 try:
                     response, cost, previous_message_id, sent_messages, response_text = await self._send(
                         client, api_messages, kwargs, direct_model, channel_id, previous_message_id,
@@ -871,6 +889,8 @@ class AnthropicService:
                         logger.warning("[%s] Logs MCP (neon) failed, retrying without it: %s",
                                        api_model, e.message)
                         kwargs = _without_logs_mcp(kwargs)
+                        if tool_rounds:
+                            kwargs = _dropping_stale_thinking(kwargs)
                         continue
                     if strict_dropped or not _is_grammar_error(e) or not kwargs.get("tools"):
                         raise
@@ -881,6 +901,18 @@ class AnthropicService:
                     strict_dropped = True
                     continue
                 total_cost += cost
+                if response.stop_reason == "schema_enforcement_failed":
+                    # A tool call never matched its strict schema. The whole response is unusable
+                    # (its text and calls can be cut short), but asking again can work.
+                    note_stat("schema_failed", 1)
+                    del code_file_ids[files_before:]
+                    if schema_retries >= MAX_SCHEMA_RETRIES:
+                        logger.error("[%s] Output didn't match a tool's schema again; giving up", api_model)
+                        raise AnthropicServiceError("Claude couldn't write a valid tool call. Try again.")
+                    schema_retries += 1
+                    logger.warning("[%s] Output didn't match a tool's schema; asking again", api_model)
+                    show("")
+                    continue
                 if (response.stop_reason == "max_tokens" and not cap_raised and kwargs["max_tokens"] < MAX_TOKENS
                         and not response_text):
                     # Thinking used the whole reply cap, so there's nothing to post. Ask once more

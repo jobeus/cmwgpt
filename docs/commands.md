@@ -85,8 +85,8 @@ missing, or to a model that no longer exists (such as the old OpenRouter ones), 
 
 | Model | Notes |
 | --- | --- |
-| `sonnet` | `claude-sonnet-5-5` on the Claude API (needs `ANTHROPIC_API_KEY`) |
-| `opus` | `claude-opus-5-5` on the Claude API (needs `ANTHROPIC_API_KEY`; 2x Sonnet's price) |
+| `sonnet` | `claude-sonnet-5-6` on the Claude API (needs `ANTHROPIC_API_KEY`) |
+| `opus` | `claude-opus-5-6` on the Claude API (needs `ANTHROPIC_API_KEY`; 2x Sonnet's price) |
 | `haiku` | `claude-haiku-5-5` on the Claude API (needs `ANTHROPIC_API_KEY`; 1/20 of Sonnet's price, 5x that for prompts over 100K tokens; what `/lobotomize` switches to) |
 | `hydrogen` | `gemini-4-hydrogen` on the Gemini API (needs `GEMINI_API_KEY`) |
 | `argon` | `gemini-4-argon` on the Gemini API (needs `GEMINI_API_KEY`; half price until December 2026) |

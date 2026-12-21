@@ -47,17 +47,17 @@ class TestNoteStat(unittest.TestCase):
             server_tool_use=SimpleNamespace(web_search_requests=2),
         )
         with cost_scope() as ledger:
-            _note_usage(SimpleNamespace(model="claude-sonnet-5-5", usage=usage))
-            _note_usage(SimpleNamespace(model="claude-sonnet-5-5", usage=usage))
+            _note_usage(SimpleNamespace(model="claude-sonnet-5-6", usage=usage))
+            _note_usage(SimpleNamespace(model="claude-sonnet-5-6", usage=usage))
         self.assertEqual(ledger.stats["requests"], 2)
         self.assertEqual(ledger.stats["output_tokens"], 400)
         self.assertEqual(ledger.stats["cache_read_input_tokens"], 24000)
         self.assertEqual(ledger.stats["web_searches"], 4)
-        self.assertEqual(ledger.stats["served_by"], ["claude-sonnet-5-5", "claude-sonnet-5-5"])
+        self.assertEqual(ledger.stats["served_by"], ["claude-sonnet-5-6", "claude-sonnet-5-6"])
 
 
     def test_server_side_tools_count_as_tools(self):
-        response = SimpleNamespace(model="claude-opus-5-5", usage=None, content=[
+        response = SimpleNamespace(model="claude-opus-5-6", usage=None, content=[
             SimpleNamespace(type="mcp_tool_use", name="search_logs", server_name="neon"),
             SimpleNamespace(type="server_tool_use", name="code_execution"),
             SimpleNamespace(type="tool_use", name="market_data"),  # counted by run_tool_call instead

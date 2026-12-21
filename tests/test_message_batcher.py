@@ -21,7 +21,7 @@ def _usage():
 
 def _succeeded(custom_id, text):
     message = SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], usage=_usage(),
-                              model="claude-sonnet-5-5", stop_reason="end_turn")
+                              model="claude-sonnet-5-6", stop_reason="end_turn")
     return SimpleNamespace(custom_id=custom_id, result=SimpleNamespace(type="succeeded", message=message))
 
 
@@ -73,7 +73,7 @@ class TestMessageBatcher(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(results[0][1], price)
         self.assertAlmostEqual(ledger.by_provider["claude-direct"], 2 * price)
         params = batches.created[0][0]["params"]
-        self.assertEqual(params["model"], "claude-sonnet-5-5")
+        self.assertEqual(params["model"], "claude-sonnet-5-6")
         self.assertEqual(params["output_config"], {"effort": "medium"})
         self.assertEqual(params["system"][0]["cache_control"], {"type": "ephemeral"})
 
