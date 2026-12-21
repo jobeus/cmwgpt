@@ -594,7 +594,7 @@ class DeathService:
         prompt = (
             f"Write a funny limerick about what {subject} is known for. It's for an "
             f"adult Discord server, so edgy is fine, as long as the jokes are about their public life and work. "
-            f"Use as many verses as it takes to cover the main things they're known for. Your reply is "
+            f"Write exactly 3 verses, covering the main things they're known for. Your reply is "
             f"posted as-is, so give only a title line and the limerick. If you don't know enough about "
             f"them to write it, reply with only {NO_LIMERICK}."
         )
