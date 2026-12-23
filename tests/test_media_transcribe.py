@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from src.utils import media_transcribe
+from src.utils.public_proxy import public_only_proxy
 from src.services.cost_service import cost_scope
 from tests.config_helpers import AsyncDictCache, cfg
 
@@ -280,7 +281,8 @@ class TestDownloadAndTranscribeVideo(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[1], "tiktok_1_a.mp3")
         self.assertEqual(args[2], "audio/mpeg")
         ydl = FakeYoutubeDL.instances[0]
-        self.assertNotIn("proxy", ydl.opts)
+        # Always the local proxy that refuses private addresses.
+        self.assertRegex(ydl.opts["proxy"], r"^http://127\.0\.0\.1:\d+$")
         # Private temp dir removed afterwards.
         self.assertFalse(os.path.exists(os.path.dirname(ydl.opts["outtmpl"])))
 
@@ -308,11 +310,15 @@ class TestDownloadAndTranscribeVideo(unittest.IsolatedAsyncioTestCase):
         )
         with patch("src.config._cached_config", cfg(groq_api_key="groq-key", transcript_proxy="http://proxy")), patch(
             "src.utils.media_transcribe.yt_dlp.YoutubeDL", side_effect=factory
-        ), patch("src.utils.media_transcribe.transcribe_audio", new_callable=AsyncMock, return_value="via proxy"):
+        ), patch("src.utils.media_transcribe.transcribe_audio", new_callable=AsyncMock, return_value="via proxy"), patch(
+            "src.utils.media_transcribe.public_only_proxy", side_effect=public_only_proxy
+        ) as guard:
             result = await self.run_dl(cache)
 
         self.assertEqual(result, "via proxy")
-        self.assertEqual(FakeYoutubeDL.instances[1].opts["proxy"], "http://proxy")
+        # The retry goes through the configured proxy, behind the local one that checks addresses.
+        self.assertEqual([c.args for c in guard.call_args_list], [(), ("http://proxy",)])
+        self.assertRegex(FakeYoutubeDL.instances[1].opts["proxy"], r"^http://127\.0\.0\.1:\d+$")
         self.assertEqual(cache[self.URL], "via proxy")
 
     async def test_download_timeout_fails_without_proxy_retry(self):

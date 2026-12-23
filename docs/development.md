@@ -129,4 +129,4 @@ Examples:
 | Understand mention requests | `src/bot/handlers/mention.py` |
 | Understand downloader behavior | `src/utils/downloader_utils.py` |
 | Understand per-user memory | `src/services/memory_service.py`, `src/db/memory_store.py` |
-| Understand outbound fetches | `src/utils/http_client.py`, `src/utils/ssrf_guard.py` |
+| Understand outbound fetches | `src/utils/http_client.py`, `src/utils/ssrf_guard.py`, `src/utils/public_proxy.py` (yt-dlp) |

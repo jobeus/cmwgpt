@@ -43,6 +43,7 @@ from src.config import get_config
 from src.services.gemini_service import VIDEO_SUMMARY_PROMPT, GeminiServiceError
 from src.utils.cache_utils import PersistentCache
 from src.utils.http_client import download_public
+from src.utils.public_proxy import PublicOnlyProxy, public_only_proxy
 from src.utils.ssrf_guard import assert_public_url
 from src.utils.instagram_utils import extract_instagram_urls, find_instagram_video_url
 from src.utils.media_transcribe import DOWNLOAD_TIMEOUT_SECONDS, download_deadline_hook
@@ -74,6 +75,8 @@ GEMINI_VIDEO_TYPES = {
     ".wmv": "video/wmv", ".3gp": "video/3gpp",
 }
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".3gp", ".mpeg", ".mpg", ".flv", ".wmv")
+
+NOT_PUBLIC = "That link doesn't point at a public address."
 
 _watch_cache = PersistentCache("video_watches")
 # Gemini deletes uploads 48 hours after they're made; reuse them for a little less.
@@ -122,7 +125,7 @@ def _youtube_seconds(url: str) -> Optional[float]:
         return None
 
 
-def _ytdlp_video(url: str, temp_dir: str, proxy: Optional[str]) -> Optional[str]:
+def _ytdlp_video(url: str, temp_dir: str, proxy: PublicOnlyProxy) -> Optional[str]:
     opts: dict = {
         # Small is fine: Gemini watches at low resolution.
         "format": "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
@@ -133,9 +136,8 @@ def _ytdlp_video(url: str, temp_dir: str, proxy: Optional[str]) -> Optional[str]
         "socket_timeout": 60,
         "max_filesize": MAX_DOWNLOAD_BYTES,
         "progress_hooks": [download_deadline_hook()],
+        **proxy.ydl_opts(),
     }
-    if proxy:
-        opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if not info:
@@ -166,23 +168,33 @@ async def download_video(url: str, temp_dir: str) -> str:
         except Exception as e:
             raise VideoError(f"Couldn't download the video: {e}") from e
         return path
-    # yt-dlp fetches whatever it's given, so a link to the local network or a cloud metadata
-    # address must be turned away here (download_public does its own check above).
+    # yt-dlp fetches whatever it's given and wherever that leads, so a link to the local network
+    # or a cloud metadata address is turned away here, and public_only_proxy checks every
+    # connection after that (download_public does its own checks above).
     try:
         await assert_public_url(url)
     except ValueError as e:
-        raise VideoError("That link doesn't point at a public address.") from e
+        raise VideoError(NOT_PUBLIC) from e
     found: Optional[str]
+    refused: list = []
     try:
-        found = await asyncio.to_thread(_ytdlp_video, url, temp_dir, None)
+        async with public_only_proxy() as guard:
+            refused = guard.refused
+            found = await asyncio.to_thread(_ytdlp_video, url, temp_dir, guard)
     except Exception as e:
+        if refused:
+            raise VideoError(NOT_PUBLIC) from e
         proxy = get_config().transcript_proxy
         if not proxy or "took longer than" in str(e):
             raise VideoError(f"Couldn't download a video from that link: {e}") from e
         logger.warning("[video] Direct download of %s failed (%s); trying the proxy", url, e)
         try:
-            found = await asyncio.to_thread(_ytdlp_video, url, temp_dir, proxy)
+            async with public_only_proxy(proxy) as guard:
+                refused = guard.refused
+                found = await asyncio.to_thread(_ytdlp_video, url, temp_dir, guard)
         except Exception as e2:
+            if refused:
+                raise VideoError(NOT_PUBLIC) from e2
             raise VideoError(f"Couldn't download a video from that link: {e2}") from e2
     if not found:
         raise VideoError("There's no video at that link.")

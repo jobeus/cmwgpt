@@ -23,6 +23,7 @@ import yt_dlp
 from src.config import get_config
 from src.services.cost_service import GROQ, record_cost
 from src.utils.http_client import download_public
+from src.utils.public_proxy import public_only_proxy
 from src.utils.ssrf_guard import assert_public_url
 
 logger = logging.getLogger(__name__)
@@ -213,7 +214,8 @@ async def download_and_transcribe_video(
         logger.error("GROQ_API_KEY is not set. Cannot transcribe %s videos.", label)
         return None
 
-    # yt-dlp fetches whatever it's given; never point it at the local network.
+    # yt-dlp fetches whatever it's given; never point it at the local network. Where the link
+    # leads from there (redirects, playlists) is checked by public_only_proxy.
     try:
         await assert_public_url(url)
     except ValueError as e:
@@ -226,9 +228,15 @@ async def download_and_transcribe_video(
     temp_dir = tempfile.mkdtemp(prefix=f"{file_prefix}_")
     try:
         ydl_opts = _build_ydl_opts(file_prefix, temp_dir)
+        refused: List[str] = []
         try:
-            audio_file = await asyncio.to_thread(_download_audio, url, ydl_opts)
+            async with public_only_proxy() as guard:
+                refused = guard.refused
+                audio_file = await asyncio.to_thread(_download_audio, url, {**ydl_opts, **guard.ydl_opts()})
         except Exception as e:
+            if refused:
+                logger.warning("Not downloading %s video %s: it leads to a non-public address", label, url)
+                return None
             if "took longer than" in str(e):
                 logger.warning("Gave up downloading %s video %s: %s", label, url, e)
                 return None
@@ -237,9 +245,10 @@ async def download_and_transcribe_video(
                 return None
             logger.warning("Direct download failed for %s: %s. Falling back to proxy.", url, e)
             try:
-                audio_file = await asyncio.to_thread(
-                    _download_audio, url,
-                    {**ydl_opts, "proxy": cfg.transcript_proxy, "progress_hooks": [download_deadline_hook()]})
+                async with public_only_proxy(cfg.transcript_proxy) as guard:
+                    audio_file = await asyncio.to_thread(
+                        _download_audio, url,
+                        {**ydl_opts, **guard.ydl_opts(), "progress_hooks": [download_deadline_hook()]})
             except Exception as e2:
                 logger.warning("Proxy download also failed for %s: %s. URL may not be a video.", url, e2)
                 return None

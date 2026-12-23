@@ -295,6 +295,7 @@ flowchart LR
 ### Fetching and caching
 
 - Outbound fetches of user-supplied URLs go through `fetch_public` / `download_public` in `src/utils/http_client.py`. The SSRF guard (`src/utils/ssrf_guard.py`, which blocks every non-global address) is re-checked on each redirect hop, and the connection is opened to an address the guard checked rather than to a second DNS lookup (so DNS rebinding can't get past it; through a proxy the proxy does the lookup and only the check applies), response bodies are size-capped, and each fetch has an overall timeout.
+- yt-dlp makes its own requests, so each download runs behind `public_only_proxy` (`src/utils/public_proxy.py`), a local proxy that applies the same check to every connection: redirects, playlists and segments included. The `TRANSCRIPT_PROXY` retry goes through it too, and formats that can't use an HTTP proxy (RTMP, RTSP) are skipped.
 - Results are kept in Redis (`cmwgpt:cache:<name>:<key>`), each entry expiring 30 days after it was last used; image data URLs expire after 7 days. Tweet and Instagram caches still store images as base64. If Redis is down they fall back to memory.
 
 ## Diagram: docker/runtime layout
@@ -357,6 +358,7 @@ flowchart LR
 | `src/db/memory_store.py` | Memory in Redis | Understand the memory keys and the 100 KB cap |
 | `src/db/redis_client.py` | Redis clients | Debug Redis connectivity |
 | `src/utils/http_client.py` | Guarded outbound fetches | Debug redirects, size caps, and fetch timeouts |
+| `src/utils/public_proxy.py` | Local proxy yt-dlp and its ffmpeg download through; refuses non-public addresses | Debug a video download that was refused |
 | `src/utils/ssrf_guard.py` | Refuses URLs that resolve to non-public addresses | Debug a link the bot refused to fetch |
 | `src/utils/downloader_utils.py` | `fetch_all_url_content`: picks the fetcher for each link | Add a link source |
 | `src/utils/cache_utils.py` | Redis-backed caches | Understand cache keys, TTLs and the in-memory fallback |

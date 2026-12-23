@@ -204,8 +204,9 @@ class TestDownloadVideo(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         def fake_ytdlp(url, temp_dir, proxy):
-            calls.append(proxy)
-            if proxy is None:
+            upstream = proxy._upstream and proxy._upstream.geturl()
+            calls.append(upstream)
+            if upstream is None:
                 raise RuntimeError("blocked")
             return "/tmp/x/video.mp4"
 
