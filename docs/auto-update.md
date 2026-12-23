@@ -20,7 +20,8 @@ The bot listens on no port. It used to run its own deploy webhook; deployd took 
    `https://deploy.jobe.wtf/cmwgpt` (Actions secrets `DEPLOY_WEBHOOK_URL`, `DEPLOY_WEBHOOK_SECRET`).
 2. deployd checks the commit out into a new release folder and builds it. The bot keeps running.
 3. deployd restarts the unit: the bot gets SIGTERM and runs its normal shutdown (state saved to
-   Redis, queue drained for up to 90 seconds, clients closed), then starts from the new folder.
+   Redis, messages already queued answered for up to 25 seconds, clients closed), then starts
+   from the new folder. Channels with messages still unanswered are told to ask again.
 4. If the new release doesn't stay up for 10 seconds, deployd switches back to the previous one.
    A failed build never touches the running bot.
 5. On start the bot compares the saved commit with the one it is running and announces the changes.

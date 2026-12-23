@@ -12,7 +12,7 @@ This service provides a queue-based message processing system to ensure:
 import asyncio
 import contextvars
 import logging
-from typing import Dict, Any, Callable, Awaitable, Optional
+from typing import Dict, Any, Callable, Awaitable, List, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 import discord
@@ -21,9 +21,13 @@ from src.utils.discord_error_utils import concise_error, is_discord_server_error
 
 logger = logging.getLogger(__name__)
 
-# How long stop() waits for workers to finish the message they're on (a mention
+# How long stop() waits for workers to finish everything already queued (a mention
 # reply can take a minute with search) before cancelling them.
-STOP_TIMEOUT_SECONDS = 90.0
+STOP_TIMEOUT_SECONDS = 25.0
+# How long stop() then spends telling channels about the messages it didn't get to. Together
+# with closing the clients, both must fit in the 35s grizzly gives the bot after SIGTERM before
+# hanging it up (jobepanel, servers/grizzly/deployd/tmux-stop).
+STOP_NOTICE_TIMEOUT_SECONDS = 5.0
 
 
 class MessageType(Enum):
@@ -67,6 +71,8 @@ class QueueService:
         self._max_queue_size = max_queue_size
         self._channel_queues: Dict[int, asyncio.Queue[QueuedMessage]] = {}
         self._channel_workers: Dict[int, asyncio.Task] = {}
+        # The message each channel's worker is on; still here after a worker was cancelled mid-message.
+        self._in_flight: Dict[int, QueuedMessage] = {}
         self._is_running = False
         self._stats = {
             "messages_processed": 0,
@@ -86,7 +92,11 @@ class QueueService:
         logger.info("QueueService started")
 
     async def stop(self) -> None:
-        """Stop all channel workers gracefully."""
+        """Stop taking messages, finish the ones already queued, then stop the workers.
+
+        Whatever isn't done after ``STOP_TIMEOUT_SECONDS`` is cancelled, and whoever
+        asked is told it won't be answered.
+        """
         if not self._is_running:
             logger.warning("QueueService is not running")
             return
@@ -103,8 +113,9 @@ class QueueService:
                 )
                 queue.put_nowait(shutdown_msg)
             except asyncio.QueueFull:
-                logger.warning(
-                    "Queue full for channel %s, forcing shutdown", channel_id)
+                # No room for the signal, and no need: the worker isn't waiting for a
+                # message, and it stops by itself once the queue is empty.
+                logger.debug("Queue full for channel %s; its worker stops once it's empty", channel_id)
 
         if self._channel_workers:
             workers = list(self._channel_workers.values())
@@ -119,10 +130,54 @@ class QueueService:
                 for task in workers:
                     task.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
+                await self._report_unfinished()
 
         self._channel_queues.clear()
         self._channel_workers.clear()
+        self._in_flight.clear()
         logger.info("QueueService stopped")
+
+    async def _report_unfinished(self) -> None:
+        """Log and tell people about the messages a timed-out ``stop`` leaves undone."""
+        notices: List[Awaitable[None]] = []
+        for channel_id, queue in self._channel_queues.items():
+            unfinished = [self._in_flight[channel_id]] if channel_id in self._in_flight else []
+            while not queue.empty():
+                unfinished.append(queue.get_nowait())
+            # A reaction turn is queued as a mention of the bot's own message: nobody is waiting for it.
+            mentions = [
+                m.discord_message for m in unfinished
+                if m.message_type == MessageType.MENTION and m.discord_message is not None
+                and m.discord_message.author != m.bot_user
+            ]
+            interactions = [
+                m.interaction for m in unfinished
+                if m.message_type == MessageType.COMMAND and m.interaction is not None
+            ]
+            if not mentions and not interactions:
+                continue
+            logger.warning("Stopping with %s mentions and %s commands unanswered in channel %s",
+                           len(mentions), len(interactions), channel_id)
+            if mentions:
+                what = "your last message" if len(mentions) == 1 else f"the last {len(mentions)} messages"
+                notices.append(mentions[0].channel.send(
+                    f"I'm restarting and didn't get to {what} here. Mention me again in a minute."))
+            notices += [
+                interaction.followup.send("I'm restarting and didn't get to this. Try again in a minute.",
+                                          ephemeral=True)
+                for interaction in interactions
+            ]
+        if not notices:
+            return
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*notices, return_exceptions=True), timeout=STOP_NOTICE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("Ran out of time telling channels about unanswered messages")
+            return
+        for result in results:
+            if isinstance(result, Exception):
+                logger.warning("Couldn't tell a channel about its unanswered messages: %s", concise_error(result))
 
     def _ensure_channel_worker(self, channel_id: int) -> asyncio.Queue:
         """
@@ -295,7 +350,8 @@ class QueueService:
         logger.debug("Channel %s processing loop started", channel_id)
         queue = self._channel_queues[channel_id]
 
-        while self._is_running:
+        # After stop() clears _is_running the worker still finishes what was already queued.
+        while self._is_running or not queue.empty():
             try:
                 queued_msg = await queue.get()
 
@@ -313,7 +369,9 @@ class QueueService:
                     queue.task_done()
                     continue
 
+                self._in_flight[channel_id] = queued_msg
                 await self._handle_queued_message(queued_msg)
+                self._in_flight.pop(channel_id, None)
                 queue.task_done()
 
             except asyncio.CancelledError:

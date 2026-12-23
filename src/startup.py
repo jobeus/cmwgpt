@@ -193,11 +193,13 @@ async def shutdown_services(services: AppServices) -> None:
         await step("reminders stop", services.reminder_service.stop)
     if getattr(services, "paper_trading_service", None) is not None:
         await step("paper trading stop", services.paper_trading_service.stop)
+    await step("death service stop", services.death_service.stop)
+    # Lets each channel finish the messages already queued (bounded by a timeout). The clients
+    # close after it, since those replies still use them.
+    await step("queue drain", services.queue_service.stop)
     if getattr(services, "alpaca_client", None) is not None:
         await step("alpaca close", services.alpaca_client.close)
     await step("death service close", services.death_service.close)
-    # Lets each channel finish the reply it is working on (bounded by a timeout).
-    await step("queue drain", services.queue_service.stop)
     await step("gemini close", services.gemini_service.close)
     await step("anthropic close", services.anthropic_service.close)
     await step("redis close", close_redis)

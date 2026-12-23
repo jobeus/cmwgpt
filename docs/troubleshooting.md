@@ -102,7 +102,7 @@ Reference: `docs/auto-update.md`
 If wrapper-driven restarts behave strangely:
 
 - check that `.venv/` (or a legacy `venv/`) exists, since the wrapper refuses to start without one
-- look at the shutdown lines in the log: the bot waits up to 90 seconds for queued replies before exiting
+- look at the shutdown lines in the log: the bot waits up to 25 seconds for queued replies before exiting
 - use `make run-direct` to rule the wrapper out
 
 ## Tests fail unexpectedly

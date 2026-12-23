@@ -386,7 +386,7 @@ flowchart LR
 
 ### Shutdown and restart
 
-1. `startup.shutdown_services` stops background jobs, drains the queue (up to 90 seconds), closes the model/HTTP clients, and closes the Redis clients.
+1. `startup.shutdown_services` stops background jobs, finishes every message already queued (up to 25 seconds; channels with any left over are told to ask again), closes the model/HTTP clients, and closes the Redis clients.
 2. `/restart` (and package updates) save state and ask the deploy agent for a fresh release; it builds while the bot runs, then stops the bot with SIGTERM, which runs the same shutdown. Without a deploy agent the bot runs the shutdown itself and `main.py` exits with code `42`.
 
 ## Key architectural traits

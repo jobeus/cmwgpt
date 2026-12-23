@@ -92,6 +92,7 @@ class TestShutdownServices(unittest.TestCase):
         services = make_shutdown_services()
         order = MagicMock()
         order.attach_mock(services.memory_service.stop, "memory_stop")
+        order.attach_mock(services.death_service.stop, "death_stop")
         order.attach_mock(services.death_service.close, "death_close")
         order.attach_mock(services.queue_service.stop, "queue_stop")
         order.attach_mock(services.gemini_service.close, "gemini_close")
@@ -104,7 +105,7 @@ class TestShutdownServices(unittest.TestCase):
         self.assertEqual(
             [c[0] for c in order.mock_calls],
             [
-                "memory_stop", "death_close", "queue_stop",
+                "memory_stop", "death_stop", "queue_stop", "death_close",
                 "gemini_close", "anthropic_close",
                 "close_redis",
             ],

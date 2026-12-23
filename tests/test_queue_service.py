@@ -531,9 +531,10 @@ class TestQueueService(unittest.TestCase):
 
     def test_stop_waits_stop_timeout_seconds_for_workers(self):
         async def run_test():
-            from src.services.queue_service import STOP_TIMEOUT_SECONDS
+            from src.services.queue_service import STOP_NOTICE_TIMEOUT_SECONDS, STOP_TIMEOUT_SECONDS
 
-            self.assertEqual(STOP_TIMEOUT_SECONDS, 90.0)
+            # grizzly hangs the bot up 35s after SIGTERM; leave a few seconds to close the clients.
+            self.assertLessEqual(STOP_TIMEOUT_SECONDS + STOP_NOTICE_TIMEOUT_SECONDS, 30.0)
             await self.queue_service.start()
             self.queue_service._ensure_channel_worker(100)
 
@@ -571,6 +572,57 @@ class TestQueueService(unittest.TestCase):
             await self.queue_service.stop()
 
             self.assertEqual(finished, [True])
+
+        self.loop.run_until_complete(run_test())
+
+    def test_stop_answers_everything_already_queued(self):
+        async def run_test():
+            for count in (2, 3):  # 3 fills the queue, leaving no room for the shutdown signal
+                await self.queue_service.start()
+                answered = []
+
+                async def handler(message, bot_user, model, answered=answered):
+                    await asyncio.sleep(0.01)
+                    answered.append(message.content)
+
+                for i in range(count):
+                    self.assertTrue(await self.queue_service.queue_mention(
+                        self._make_mock_message(content=str(i)), MagicMock(), "m", handler))
+                await self.queue_service.stop()
+                self.assertEqual(answered, [str(i) for i in range(count)])
+
+        self.loop.run_until_complete(run_test())
+
+    def test_stop_tells_people_what_it_ran_out_of_time_for(self):
+        async def run_test():
+            await self.queue_service.start()
+            bot_user = MagicMock()
+            sent = AsyncMock()
+
+            async def stuck(*args):
+                await asyncio.sleep(60)
+
+            mentions = [self._make_mock_message() for _ in range(2)]
+            for message in mentions:
+                message.channel.send = sent
+            reaction_turn = self._make_mock_message(channel_id=200)
+            reaction_turn.author = bot_user
+            reaction_turn.channel.send = AsyncMock()
+            for message in [*mentions, reaction_turn]:
+                await self.queue_service.queue_mention(message, bot_user, "m", stuck)
+            interaction = MagicMock()
+            interaction.channel.id = 100
+            interaction.followup.send = AsyncMock(side_effect=RuntimeError("Discord is down"))
+            await self.queue_service.queue_command(interaction, stuck)
+
+            with patch("src.services.queue_service.STOP_TIMEOUT_SECONDS", 0.05):
+                await self.queue_service.stop()
+
+            # One message for the channel: the mention being answered and the one waiting.
+            sent.assert_awaited_once()
+            self.assertIn("the last 2 messages", sent.await_args.args[0])
+            interaction.followup.send.assert_awaited_once()
+            reaction_turn.channel.send.assert_not_awaited()
 
         self.loop.run_until_complete(run_test())
 
