@@ -1,5 +1,5 @@
 discord.py>=2.7.1
-python-dotenv>=1.2.4
+python-dotenv>=1.2.5
 anthropic>=2.25.0
 httpx>=0.29.0
 Pillow>=13.0.0
